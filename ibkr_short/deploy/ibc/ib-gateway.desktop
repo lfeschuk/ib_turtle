@@ -1,0 +1,12 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=IB Gateway
+GenericName=Interactive Brokers Gateway
+Comment=Open the IB Gateway that runs under IBC (starts it if it is not running)
+Exec=/usr/bin/python3 @HOME@/ibc/open_gateway.py
+Icon=@HOME@/ibc/ibgateway.png
+Terminal=false
+Categories=Office;Finance;
+Keywords=IBKR;Interactive;Brokers;TWS;Gateway;IBC;
+StartupNotify=false

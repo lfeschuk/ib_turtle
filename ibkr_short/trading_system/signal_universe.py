@@ -12,7 +12,7 @@ from .strategy_core import compute_entry_and_brackets
 
 
 def signal_outcomes(adapter, signal_mask: np.ndarray, score: np.ndarray, cfg: EngineConfig,
-                    t_lo: int = 0) -> pd.DataFrame:
+                    t_lo: int = 0, is_d2: bool = False) -> pd.DataFrame:
     """Hypothetical single-position result of every signal (t, j) with t >= t_lo, using the engine's
     exact entry, stop/target/time-exit, slippage, locate and borrow rules. Signals that cannot be
     resolved before the end of the data are dropped."""
@@ -26,7 +26,7 @@ def signal_outcomes(adapter, signal_mask: np.ndarray, score: np.ndarray, cfg: En
         if t < t_lo:
             continue
         ref_close, ref_high = float(C[t, j]), float(H[t, j])
-        e, stop, target = compute_entry_and_brackets(ref_close, ref_high, cfg)
+        e, stop, target = compute_entry_and_brackets(ref_close, ref_high, cfg, is_d2=is_d2)
         mark = ref_close
         borrow = 0.0
         exit_px, reason, exit_t = None, None, None

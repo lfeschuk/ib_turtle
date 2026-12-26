@@ -35,9 +35,9 @@ def _finite(x) -> bool:
 
 
 # ------------------------------------------------------------------------------------------- twin mechanics
-def model_entry(close: float, high: float, cfg: EngineConfig) -> dict:
+def model_entry(close: float, high: float, cfg: EngineConfig, is_d2: bool = False) -> dict:
     """The backtest's entry: sell at the official close less slippage, stop and target from the close and high."""
-    entry, stop, target = compute_entry_and_brackets(close, high, cfg)
+    entry, stop, target = compute_entry_and_brackets(close, high, cfg, is_d2=is_d2)
     return {"m_close": close, "m_entry": entry, "m_stop": stop, "m_target": target, "m_mark": close, "m_borrow": 0.0}
 
 
@@ -155,12 +155,21 @@ def edge_stats(rows: list[dict], model, last: dict | None = None) -> dict:
     z = out["z_mean"]
     fade = evidence = 0.0
     if model is not None:
-        ranks = np.array([model.rank(r["score"], ret) for r, ret in zip(closed, rets)], dtype=float)
+        is_d2_row = lambda r: "D2" in (r.get("setups") or "")
+        ranks = np.array(
+            [model.rank(r["score"], ret, is_d2=True) if is_d2_row(r) else model.rank(r["score"], ret)
+             for r, ret in zip(closed, rets)],
+            dtype=float,
+        )
         half = 2 * UNIFORM_SD / math.sqrt(n)
         z = float((ranks.mean() - 0.5) / (UNIFORM_SD / math.sqrt(n)))
         out.update(rank=float(ranks.mean()), rank_lo=0.5 - half, rank_hi=0.5 + half, z_rank=z)
         s = (ranks - 0.5) / UNIFORM_SD
-        deltas = np.array([model.rank_drop_without_edge(mu) / UNIFORM_SD if mu > 0 else 0.0 for mu in mus])
+        deltas = np.array(
+            [(model.rank_drop_without_edge(mu, is_d2=True) if is_d2_row(r) else model.rank_drop_without_edge(mu)) / UNIFORM_SD
+             if mu > 0 else 0.0
+             for r, mu in zip(closed, mus)]
+        )
         llr = deltas * s + deltas ** 2 / 2  # log evidence for "edge as backtested" over "no edge", per trade
         for x in llr:
             fade = max(0.0, fade - x)

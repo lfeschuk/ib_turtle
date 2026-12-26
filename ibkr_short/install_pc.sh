@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# Dual-Strategy IBKR Bot (Gap Short + 0DTE SPX Put BWB) — All-in-One PC Installer
+# Gap-Short IBKR Bot (Small-Cap 100%+ Gap + D2 Short) — All-in-One PC Installer
 # ==============================================================================
 # Usage on your Ubuntu PC:
 #   bash install_pc.sh
@@ -8,8 +8,6 @@
 # Optional flags:
 #   --yes / -y              Accept defaults without interactive prompts
 #   --port <4002|7497|...>  Set IB Gateway / TWS socket port (default: 4002 for IB Gateway Paper)
-#   --shared-100k           Configure Shared 1x$100k mode (yearly_house + 95% margin guard)
-#                           (default is Independent 2x$100k Paper Ledgers)
 #   --skip-sudo             Skip sudo steps (apt, timedatectl, sleep mask, linger)
 # ==============================================================================
 
@@ -37,7 +35,6 @@ NEXT_STEPS=()
 ASSUME_YES=0
 SKIP_SUDO=0
 BROKER_PORT=""
-CAPITAL_MODE="independent"   # "independent" (2x$100k) or "shared" (1x$100k yearly_house)
 TARGET_DIR="${HOME}/gapshort"
 CONFIG_DIR="${HOME}/.config/gapshort"
 CONFIG_FILE="${CONFIG_DIR}/config.toml"
@@ -54,20 +51,12 @@ while [[ $# -gt 0 ]]; do
       BROKER_PORT="${2:-4002}"
       shift 2
       ;;
-    --shared-100k)
-      CAPITAL_MODE="shared"
-      shift
-      ;;
-    --independent-200k)
-      CAPITAL_MODE="independent"
-      shift
-      ;;
     --skip-sudo)
       SKIP_SUDO=1
       shift
       ;;
     -h|--help)
-      sed -n '2,16p' "$0"
+      sed -n '2,14p' "$0"
       exit 0
       ;;
     *)
@@ -80,7 +69,7 @@ done
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 echo -e "${BOLD}==============================================================================${NC}"
-echo -e "${BOLD} Dual-Strategy IBKR Bot Installer (Small-Cap Gap Short + 0DTE SPX Put BWB)${NC}"
+echo -e "${BOLD} Gap-Short IBKR Bot Installer (Small-Cap 100%+ Gap + D2 Short)${NC}"
 echo -e "${BOLD} Target Directory : ${TARGET_DIR}${NC}"
 echo -e "${BOLD} Config File      : ${CONFIG_FILE}${NC}"
 echo -e "${BOLD}==============================================================================${NC}"
@@ -204,6 +193,7 @@ if [[ -f "${SCRIPT_DIR}/trading_system/live/main.py" ]]; then
     cp -a "${SCRIPT_DIR}/trading_system" "${TARGET_DIR}/"
     cp -a "${SCRIPT_DIR}/deploy" "${TARGET_DIR}/"
     [[ -f "${SCRIPT_DIR}/README.md" ]] && cp -a "${SCRIPT_DIR}/README.md" "${TARGET_DIR}/"
+    [[ -f "${SCRIPT_DIR}/STRATEGY_AND_KELLY_SUMMARY.md" ]] && cp -a "${SCRIPT_DIR}/STRATEGY_AND_KELLY_SUMMARY.md" "${TARGET_DIR}/"
     [[ -f "${SCRIPT_DIR}/install_pc.sh" ]] && cp -a "${SCRIPT_DIR}/install_pc.sh" "${TARGET_DIR}/"
     ok "Copied bot files to ${TARGET_DIR}"
   fi
@@ -233,8 +223,17 @@ else
   fail "Could not find trading_system/ or gapshort-live-*.tar.gz in ${SCRIPT_DIR} or ~/Downloads."
 fi
 
-if [[ -f "${TARGET_DIR}/trading_system/live/main.py" ]] && [[ -f "${TARGET_DIR}/trading_system/live/bwb_service.py" ]]; then
-  ok "Verified both bots present in ${TARGET_DIR} (Gap Short + 0DTE SPX Put BWB)"
+# The 0DTE SPX BWB strategy was retired on 2026-11-05: remove its old modules (copy/extract only adds files).
+# Its journal databases in the data folder are left untouched.
+for retired in bwb_strategy.py bwb_broker.py bwb_service.py; do
+  if [[ -f "${TARGET_DIR}/trading_system/live/${retired}" ]]; then
+    rm -f "${TARGET_DIR}/trading_system/live/${retired}"
+    ok "Removed retired 0DTE module trading_system/live/${retired}"
+  fi
+done
+
+if [[ -f "${TARGET_DIR}/trading_system/live/main.py" ]] && [[ -f "${TARGET_DIR}/trading_system/live/service.py" ]]; then
+  ok "Verified bot present in ${TARGET_DIR} (Gap Short)"
 else
   fail "Bot source files missing in ${TARGET_DIR}/trading_system/live/"
 fi
@@ -271,15 +270,21 @@ fi
 SELF_TEST_ERR="$(cd "${TARGET_DIR}" && "${TARGET_DIR}/.venv/bin/python" -c "
 import numpy, pandas, ib_async, fastapi, uvicorn
 from trading_system.live.config import LiveConfig
-from trading_system.live.bwb_strategy import compute_earned_kelly_fraction, summarize_bwb_premium_audit
+from trading_system.live.live_strategy import PerBetModel
+from trading_system.live.service import PACKAGED_MODEL
 import trading_system.live.main
-import trading_system.live.bwb_service
 import trading_system.live.web_server
-assert abs(compute_earned_kelly_fraction(100000, 100000, 100000, LiveConfig().bwb) - 0.075) < 1e-6
-assert summarize_bwb_premium_audit([], 0.20, 0.20, 'paper')['verdict'] == 'early'
+import trading_system.live.dux_service, trading_system.live.dux_broker
+from trading_system.live.dux_rules import MinuteBar, simulate_variants
+m = PerBetModel(PACKAGED_MODEL)
+assert 0.015 < m.fraction(1.5, is_d2=False) / 6.0 < 0.10
+assert 0.015 < m.fraction(0.7, is_d2=True) / 6.0 < 0.10
+bars = [MinuteBar(570 + i, 10 - i * 0.01, 10.05 - i * 0.01, 9.95 - i * 0.01, 9.99 - i * 0.01, 1e4) for i in range(390)]
+r = simulate_variants(bars)
+assert r['X_T1_cap25']['reason'] == 'close' and r['X_T1_cap25']['net'] > 0
 " 2>&1)"
 if [[ $? -eq 0 ]]; then
-  ok "Self-test passed: all modules import cleanly and Kelly sizing math verified"
+  ok "Self-test passed: all modules import cleanly, Kelly sizing math and the Dux simulator verified"
 else
   fail "Python module self-test failed inside ${TARGET_DIR}/.venv: ${SELF_TEST_ERR}"
 fi
@@ -287,7 +292,7 @@ fi
 # ------------------------------------------------------------------------------
 # STEP 4: Detect IB Gateway / TWS Port & Create ~/.config/gapshort/config.toml
 # ------------------------------------------------------------------------------
-step "Step 4/7: Configuring IB Gateway / TWS Port & Capital Mode"
+step "Step 4/7: Configuring IB Gateway / TWS Port"
 
 mkdir -p "${CONFIG_DIR}" "${DATA_DIR}"
 chmod 700 "${CONFIG_DIR}" "${DATA_DIR}" 2>/dev/null || true
@@ -325,30 +330,20 @@ if [[ -z "${BROKER_PORT}" ]]; then
   fi
 fi
 
-if [[ "$ASSUME_YES" -eq 0 ]]; then
-  echo ""
-  echo "  How should capital be allocated between the 2 strategies?"
-  echo "    1) Two Independent \$100,000 Paper Ledgers (\$200k total — monitor each strategy separately) [Default]"
-  echo "    2) Shared \$100,000 Account (return-stacked on same \$100k with Jan-1 principal lock + 95% margin guard)"
-  read -r -p "  Select 1 or 2 [1]: " cap_choice
-  if [[ "${cap_choice:-1}" == "2" ]]; then
-    CAPITAL_MODE="shared"
-  else
-    CAPITAL_MODE="independent"
-  fi
-fi
-
 WRITE_CFG="y"
-if [[ -f "${CONFIG_FILE}" ]] && [[ "$ASSUME_YES" -eq 0 ]]; then
-  read -r -p "  Config ${CONFIG_FILE} already exists. Update it with these settings? (backup saved) [Y/n]: " ow_ans
-  WRITE_CFG="${ow_ans:-y}"
+if [[ -f "${CONFIG_FILE}" ]]; then
+  if [[ "$ASSUME_YES" -eq 0 ]]; then
+    read -r -p "  Config ${CONFIG_FILE} already exists. Update it with these settings? (backup saved) [y/N]: " ow_ans
+    WRITE_CFG="${ow_ans:-n}"
+  else
+    WRITE_CFG="n"      # --yes never overwrites an existing config (notification settings etc. would be lost)
+  fi
 fi
 
 if [[ "${WRITE_CFG,,}" =~ ^y ]]; then
   [[ -f "${CONFIG_FILE}" ]] && cp "${CONFIG_FILE}" "${CONFIG_FILE}.bak"
-  if [[ "${CAPITAL_MODE}" == "shared" ]]; then
-    cat > "${CONFIG_FILE}" <<EOF
-# Auto-generated by install_pc.sh — Shared \$100,000 Capital Mode (Yearly Jan-1 Lock + 95% Margin Guard)
+  cat > "${CONFIG_FILE}" <<EOF
+# Auto-generated by install_pc.sh — Gap Short (\$100,000 ledger)
 mode = "paper"
 tws_host = "127.0.0.1"
 tws_port = ${BROKER_PORT}
@@ -356,7 +351,6 @@ client_id = 17
 allow_live = false
 
 initial_capital = 100000.0
-isolated_capital = false
 
 http_host = "127.0.0.1"
 http_port = 8787
@@ -365,92 +359,31 @@ secrets_path = "~/.config/gapshort/secrets.json"
 
 decision_minutes_before_close = 15
 reconcile_minutes_after_close = 15
-max_positions = 6
+enable_d2 = true
+max_positions = 12
 hold_days = 3
 cooldown_days = 10
 slip_per_side = 0.005
 
 [sizing]
-mode = "perbet_house"
+mode = "perbet"
 static_pct = 0.035
-kelly_mult = 0.1667
+kelly_mult = 0.25
 profit_kelly_mult = 0.3333
 max_position_pct = 0.10
+max_gross_pct = 0.35
 model_path = "~/gapshort/trading_system/live/model_perbet.json"
 
-[bwb]
+# Steven Dux intraday setups, same \$100k ledger: Gap-up short at 10:00 ET and First Red Day at the open.
+# trade = true -> real orders in paper/live mode; false -> virtual trades only. Every decision is logged.
+[dux]
 enabled = true
-initial_capital = 100000.0
-isolated_capital = false
-delta_mid = 0.15
-w1_sd = 0.28
-w_risk_sd = 1.30
-sizing_mode = "yearly_house"
-base_collat_pct = 0.075
-floor_collat_pct = 0.050
-max_collat_pct = 0.200
-profit_share = 0.50
-max_combined_margin_pct = 0.95
-symbol = "SPX"
-entry_minutes_after_open = 60
-min_net_credit_pct = 0.0
-entry_timeout_sec = 90
-client_id_offset = 1
+trade = true
+gap_size_pct = 0.10
+frd_size_pct = 0.10
+max_gross_pct = 1.0
 EOF
-    ok "Wrote ${CONFIG_FILE} (Port=${BROKER_PORT}, Mode=Shared \$100k + yearly_house + 95% margin guard)"
-  else
-    cat > "${CONFIG_FILE}" <<EOF
-# Auto-generated by install_pc.sh — Two Independent \$100,000 Paper Ledgers (\$200k Combined)
-mode = "paper"
-tws_host = "127.0.0.1"
-tws_port = ${BROKER_PORT}
-client_id = 17
-allow_live = false
-
-initial_capital = 100000.0
-isolated_capital = true
-
-http_host = "127.0.0.1"
-http_port = 8787
-data_dir = "~/.local/share/gapshort"
-secrets_path = "~/.config/gapshort/secrets.json"
-
-decision_minutes_before_close = 15
-reconcile_minutes_after_close = 15
-max_positions = 6
-hold_days = 3
-cooldown_days = 10
-slip_per_side = 0.005
-
-[sizing]
-mode = "static"
-static_pct = 0.035
-kelly_mult = 0.1667
-profit_kelly_mult = 0.3333
-max_position_pct = 0.10
-model_path = "~/gapshort/trading_system/live/model_perbet.json"
-
-[bwb]
-enabled = true
-initial_capital = 100000.0
-isolated_capital = true
-delta_mid = 0.20
-w1_sd = 0.32
-w_risk_sd = 1.30
-sizing_mode = "earned_ramp"
-base_collat_pct = 0.075
-floor_collat_pct = 0.050
-max_collat_pct = 0.200
-profit_share = 0.50
-max_combined_margin_pct = 0.95
-symbol = "SPX"
-entry_minutes_after_open = 60
-min_net_credit_pct = 0.0
-entry_timeout_sec = 90
-client_id_offset = 1
-EOF
-    ok "Wrote ${CONFIG_FILE} (Port=${BROKER_PORT}, Mode=Two Independent \$100k Paper Ledgers)"
-  fi
+  ok "Wrote ${CONFIG_FILE} (Port=${BROKER_PORT}, 1/4 per-bet Kelly, Dux gap 10% / FRD 10%)"
 
   CFG_ERR="$(cd "${TARGET_DIR}" && "${TARGET_DIR}/.venv/bin/python" -c "
 from trading_system.live.config import load_config
@@ -463,6 +396,21 @@ load_config('${CONFIG_FILE}')
   fi
 else
   ok "Kept existing ${CONFIG_FILE}"
+  if ! grep -q '^\[dux\]' "${CONFIG_FILE}"; then
+    cat >> "${CONFIG_FILE}" <<'EOF'
+
+# Steven Dux intraday setups, same $100k ledger: Gap-up short at 10:00 ET and First Red Day at the open.
+# trade = true -> real orders in paper/live mode; false -> virtual trades only. Every decision is logged.
+# (added by install_pc.sh; set trade = false to run the Dux book virtually)
+[dux]
+enabled = true
+trade = true
+gap_size_pct = 0.10
+frd_size_pct = 0.10
+max_gross_pct = 1.0
+EOF
+    warn "Added a [dux] table to ${CONFIG_FILE}: Dux sends REAL orders in paper/live mode (trade = true, 10% / 10%)"
+  fi
 fi
 
 # ------------------------------------------------------------------------------
@@ -544,7 +492,7 @@ if port_is_open "${BROKER_PORT}"; then
   CHECK_RC=$?
   echo "${CHECK_OUT}" | sed 's/^/    /'
   if [[ "$CHECK_RC" -eq 0 ]]; then
-    ok "IB Gateway API check passed for both strategies (clientId 17 & 18)!"
+    ok "IB Gateway API check passed (clientId 17)!"
   else
     warn "IB Gateway port ${BROKER_PORT} is open, but 'check' reported an issue above."
     NEXT_STEPS+=("Review the IB Gateway check output above and re-run: ~/gapshort/.venv/bin/python -m trading_system.live.main check --config ~/.config/gapshort/config.toml")
@@ -597,7 +545,7 @@ fi
 echo -e "${BOLD}==============================================================================${NC}"
 echo -e "  Bot Directory    : ${TARGET_DIR}"
 echo -e "  Python Venv      : ${TARGET_DIR}/.venv/bin/python"
-echo -e "  Config File      : ${CONFIG_FILE} (Port ${BROKER_PORT}, Mode: ${CAPITAL_MODE})"
+echo -e "  Config File      : ${CONFIG_FILE} (Port ${BROKER_PORT})"
 echo -e "  PC Web Dashboard : http://localhost:8787"
 echo -e "  Live Service Log : journalctl --user -u gapshort -f"
 
@@ -612,11 +560,13 @@ echo -e "\n${BOLD}What To Do Next:${NC}"
 if [[ "${#NEXT_STEPS[@]}" -eq 0 ]]; then
   echo -e "  1. Open ${BOLD}http://localhost:8787${NC} in your browser (or your Tailscale https:// URL on your phone) and sign in."
   echo -e "  2. Keep IB Gateway open and logged into Paper Trading (with Auto-Restart set to 11:45 PM ET)."
-  echo -e "  3. The service will automatically trade 0DTE SPX Put BWB at 10:30 AM ET, Gap Short at 15:45 ET, and reconcile both at 16:15 ET."
+  echo -e "  3. The service will automatically place Gap Short orders at 15:45 ET and reconcile at 16:15 ET."
+  echo -e "     Dux setups (same ledger): pre-market scan 9:20, First Red Day shorts ~9:31, gap shorts 10:00,"
+  echo -e "     market covers 15:44, shadow book + next-day plans 16:12 ET. Report: ... main dux-report --config ..."
 else
   for idx in "${!NEXT_STEPS[@]}"; do
     echo -e "  $((idx+1)). ${NEXT_STEPS[$idx]}"
   done
-  echo -e "  $(( ${#NEXT_STEPS[@]} + 1 )). Open ${BOLD}http://localhost:8787${NC} in your PC browser to view the Dual-Strategy Dashboard (Both | Gap Short | 0DTE BWB)."
+  echo -e "  $(( ${#NEXT_STEPS[@]} + 1 )). Open ${BOLD}http://localhost:8787${NC} in your PC browser to view the Gap Short dashboard."
 fi
 echo -e "${BOLD}==============================================================================${NC}"

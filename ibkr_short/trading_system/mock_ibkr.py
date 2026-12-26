@@ -187,6 +187,16 @@ class MockIBKRBroker:
             bid_ask_spread_pct=cfg.slip_per_side,
             source="modeled",
         )
+        # A symbol absent from a supplied IBKR borrow table is not shortable (same rule as the reference
+        # engine in adapters.run_replay); without a table every symbol gets `default_bq`.
+        self.missing_slb_bq = BorrowQuote(
+            ticker="MISSING_SLB",
+            shortable=False,
+            available_shares=0,
+            fee_rate_annual=cfg.borrow_annual,
+            bid_ask_spread_pct=cfg.slip_per_side,
+            source="ibkr_slb_missing",
+        )
 
         # Connection & Virtual Clock state
         self._connected: bool = False
@@ -423,7 +433,7 @@ class MockIBKRBroker:
         """Simulate IBKR Generic Tick 236 (Shortable Shares) & Tick 456 (IBKR Borrow Fee Rate)."""
         self._assert_causal(self.current_day_idx)
         if self.borrow_quotes is not None:
-            return self.borrow_quotes.get(contract.symbol, self.default_bq)
+            return self.borrow_quotes.get(contract.symbol, self.missing_slb_bq)
         return self.default_bq
 
     # -------------------------------------------------------------------------
@@ -498,7 +508,8 @@ class MockIBKRBroker:
         ref_close = float(self.adapter.C[t, j])
         ref_high = float(self.adapter.H[t, j])
 
-        entry_fill, stop_px, tgt_px = compute_entry_and_brackets(ref_close, ref_high, self.cfg)
+        is_d2 = "D2" in (trade.order.setups_str or "")
+        entry_fill, stop_px, tgt_px = compute_entry_and_brackets(ref_close, ref_high, self.cfg, is_d2=is_d2)
         notional = trade.order.notional_dollars
         shares = notional / entry_fill if entry_fill > 0 else trade.order.totalQuantity
 
@@ -831,11 +842,12 @@ class MockIBKRBroker:
                     f"Day {day_idx}: orphan active order {tr.order.orderId} ({tr.order.orderRef}) for closed symbol {tr.contract.symbol}"
                 )
 
-        for sym in open_pos_by_sym:
+        for sym, pos in open_pos_by_sym.items():
             orders = active_orders_by_sym.get(sym, [])
-            if len(orders) != 2:
+            expected_children = 1 if pos.target_price <= 0 else 2
+            if len(orders) != expected_children:
                 self.invariant_failures.append(
-                    f"Day {day_idx}: open position {sym} has {len(orders)} active OCA child orders (expected 2)"
+                    f"Day {day_idx}: open position {sym} has {len(orders)} active OCA child orders (expected {expected_children})"
                 )
 
         self.invariant_checks_passed += 1
@@ -949,6 +961,11 @@ class LiveIBKRTradingBot:
         else:
             high252_prev = float("nan")
 
+        if len(prior_bars) >= 2 and math.isfinite(prior_bars[-2].close) and prior_bars[-2].close > 0:
+            prev_surge = float(prior_bars[-1].high / prior_bars[-2].close - 1.0)
+        else:
+            prev_surge = float("nan")
+
         ticker_idx = int(meta["ticker_idx"])
         pre = PreEventContext(
             ticker=contract.symbol,
@@ -965,6 +982,7 @@ class LiveIBKRTradingBot:
             corrupt_vendor_bar=bool(meta["corrupt_vendor_bar"]),
             pit_mcap_prev=float(meta["pit_mcap_prev"]),
             pit_shares_prev=float(meta["pit_shares_prev"]),
+            prev_surge=prev_surge,
         )
         bar_snap = BarSnapshot(
             date=today_bar.date,
@@ -1054,11 +1072,16 @@ class LiveIBKRTradingBot:
         if not cands:
             return
 
-        # 4. Rank candidates descending by score (deterministic tie-break on ticker_idx)
-        cands.sort(key=lambda pair: pair[0].ticker_idx)
-        cands.sort(key=lambda pair: -pair[0].score if math.isfinite(pair[0].score) else 1e9)
+        # 4. Rank candidates: 100%+ setups get slot priority; D2 fills remaining idle slots, ranked by score
+        cands.sort(
+            key=lambda pair: (
+                1 if pair[0].d2 else 0,
+                -pair[0].score if math.isfinite(pair[0].score) else 1e9,
+                pair[0].ticker_idx,
+            )
+        )
 
-        # 5. Place 3-leg IBKR OCA Bracket Orders (Parent Short + Child StopLimit + Child Target Limit)
+        # 5. Place IBKR OCA Bracket Orders (3-leg with target for 100%+, 2-leg stop-only for D2)
         slots_remaining = self.cfg.max_positions - len(open_ticker_indices)
         for sig, contract in cands:
             if slots_remaining <= 0:
@@ -1069,7 +1092,9 @@ class LiveIBKRTradingBot:
             if day_idx - self.last_exit_day.get(j, -10**9) < self.cfg.cooldown_days:
                 continue
 
-            entry_fill, stop_px, tgt_px = compute_entry_and_brackets(sig.ref_close, sig.ref_high, self.cfg)
+            entry_fill, stop_px, tgt_px = compute_entry_and_brackets(
+                sig.ref_close, sig.ref_high, self.cfg, is_d2=sig.d2
+            )
             notional = cur_eq * self.cfg.pos_pct
             shares = notional / entry_fill if entry_fill > 0 else 0.0
             if shares <= 0:
@@ -1077,7 +1102,8 @@ class LiveIBKRTradingBot:
 
             parent_id = self.ib.getReqId()
             stop_id = self.ib.getReqId()
-            target_id = self.ib.getReqId()
+            has_target = tgt_px > 0
+            target_id = self.ib.getReqId() if has_target else 0
             oca_group = f"OCA_{contract.symbol}_{day_idx}_{parent_id}"
 
             parent_order = MockIBOrder(
@@ -1105,30 +1131,31 @@ class LiveIBKRTradingBot:
                 ocaGroup=oca_group,
                 ocaType=1,
                 outsideRth=True,
-                transmit=False,
+                transmit=not has_target,
                 orderRef="BRACKET_STOP",
             )
-            target_order = MockIBOrder(
-                orderId=target_id,
-                parentId=parent_id,
-                action="BUY",
-                totalQuantity=shares,
-                orderType="LMT",
-                lmtPrice=tgt_px,
-                tif="GTC",
-                ocaGroup=oca_group,
-                ocaType=1,
-                outsideRth=True,
-                transmit=True,
-                orderRef="BRACKET_TARGET",
-            )
-
-            # Register child bracket orders and execute parent EOD short entry
             self.ib.placeOrder(contract, stop_order)
-            self.ib.placeOrder(contract, target_order)
+            submitted = [parent_order, stop_order]
+            if has_target:
+                target_order = MockIBOrder(
+                    orderId=target_id,
+                    parentId=parent_id,
+                    action="BUY",
+                    totalQuantity=shares,
+                    orderType="LMT",
+                    lmtPrice=tgt_px,
+                    tif="GTC",
+                    ocaGroup=oca_group,
+                    ocaType=1,
+                    outsideRth=True,
+                    transmit=True,
+                    orderRef="BRACKET_TARGET",
+                )
+                self.ib.placeOrder(contract, target_order)
+                submitted.append(target_order)
             parent_trade = self.ib.placeOrder(contract, parent_order)
 
-            self.orders_submitted_log.extend([parent_order, stop_order, target_order])
+            self.orders_submitted_log.extend(submitted)
             if parent_trade.orderStatus.status == "Filled":
                 open_ticker_indices.add(j)
                 slots_remaining -= 1

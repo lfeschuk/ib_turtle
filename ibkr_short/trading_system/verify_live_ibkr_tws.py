@@ -6,8 +6,8 @@ for recent 2026 signals (plus today's live movers), and compares IBKR vs. Yahoo 
 signal-for-signal.
 
 Usage:
-  /usr/local/google/home/lfesch/.gemini/jetski/scratch/minervini_sepa/.venv/bin/python \
-    /usr/local/google/home/lfesch/.gemini/jetski/scratch/smallcap_gap_short/trading_system/verify_live_ibkr_tws.py \
+  python \
+    ./trading_system/verify_live_ibkr_tws.py \
     --host 127.0.0.1 --port 7497 --sample 25
 """
 from __future__ import annotations
@@ -20,7 +20,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-SCRATCH_DIR = Path("/usr/local/google/home/lfesch/.gemini/jetski/scratch/smallcap_gap_short")
+SCRATCH_DIR = (Path(__file__).resolve().parent.parent)
 if str(SCRATCH_DIR) not in sys.path:
     sys.path.insert(0, str(SCRATCH_DIR))
 
@@ -55,8 +55,8 @@ def main():
         print("     - Check 'Enable ActiveX and Socket Clients'")
         print("     - Check 'Read-Only API' (guarantees zero orders can be placed during Stage 2)")
         print("     - Verify Socket Port (7497 = Paper TWS, 7496 = Live TWS, 4002 = Paper Gateway, 4001 = Live Gateway)")
-        print("  3. If TWS runs on your local laptop/desktop while this agent runs on lfesch.c.googlers.com,")
-        print("     forward the port over SSH:  ssh -L 7497:127.0.0.1:7497 lfesch.c.googlers.com (or -R 7497:127.0.0.1:7497)")
+        print("  3. If TWS runs on your local laptop/desktop while this agent runs on workstation,")
+        print("     forward the port over SSH:  ssh -L 7497:127.0.0.1:7497 workstation (or -R 7497:127.0.0.1:7497)")
         sys.exit(0)
 
     import ib_async as ib

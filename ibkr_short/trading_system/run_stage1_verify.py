@@ -10,8 +10,8 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-SCRATCH_DIR = Path("/usr/local/google/home/lfesch/.gemini/jetski/scratch/smallcap_gap_short")
-AUDIT_DIR = Path("/usr/local/google/home/lfesch/.gemini/jetski/brain/3e509893-e255-4d7e-a8e1-29900a0f488b/scratch/audit")
+SCRATCH_DIR = (Path(__file__).resolve().parent.parent)
+AUDIT_DIR = (Path(__file__).resolve().parent.parent / 'audit')
 if str(SCRATCH_DIR) not in sys.path:
     sys.path.insert(0, str(SCRATCH_DIR))
 if str(AUDIT_DIR) not in sys.path:

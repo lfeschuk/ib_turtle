@@ -17,7 +17,7 @@ from pathlib import Path
 
 import pandas as pd
 
-SCRATCH_DIR = Path("/usr/local/google/home/lfesch/.gemini/jetski/scratch/smallcap_gap_short")
+SCRATCH_DIR = (Path(__file__).resolve().parent.parent)
 if str(SCRATCH_DIR) not in sys.path:
     sys.path.insert(0, str(SCRATCH_DIR))
 

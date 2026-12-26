@@ -26,6 +26,11 @@ class EngineConfig:
     hi_mult: float = 1.01
     stop_floor: float = 0.08
     target_pct: float = 0.35        # +35% profit target (cover at Entry * 0.65)
+    # Tier-2 D2 (+50%..+99% bagholder dilution short) parameters (fills idle slots behind 100%+ setups)
+    enable_d2: bool = False
+    d2_stop_cap: float = 0.20       # +20% max stop cap above entry price for D2
+    d2_stop_floor: float = 0.0      # Structural stop at min(+20%, Day1_High * 1.01)
+    d2_target_pct: float = 0.0      # Hold to Day-3 MOC cover unless stopped out
     # Friction parameters (overridden by live IBKR SLB / spread quotes in Stage 2/3 when use_live_quotes=True)
     slip_per_side: float = 0.005    # 0.50%/side (or 1.00%/side)
     stop_extra_slip: float = 0.020  # +2.00% extra halt/gap stop-out slippage penalty
@@ -56,6 +61,7 @@ class PreEventContext:
     corrupt_vendor_bar: bool        # True if cross-vendor check flagged a corrupt bar on t
     pit_mcap_prev: float            # Split-adjusted point-in-time Market Cap ($) as of t-1 (NaN if unknown)
     pit_shares_prev: float          # Split-adjusted point-in-time Shares Out as of t-1 (NaN if unknown)
+    prev_surge: float = float("nan")  # Prior-day intraday surge High[t-1] / Close[t-2] - 1 as of t-1
 
 
 @dataclass(frozen=True)
@@ -108,6 +114,7 @@ class SignalCandidate:
     ref_high: float
     dollar_vol: float
     borrow_quote: BorrowQuote
+    d2: bool = False
 
     @property
     def setups_str(self) -> str:
@@ -118,6 +125,8 @@ class SignalCandidate:
             tags.append("S5b")
         if self.i3b:
             tags.append("I3b")
+        if self.d2:
+            tags.append("D2")
         return "+".join(tags)
 
 

@@ -5,6 +5,8 @@
    exactly the backtest's trades, and worse fills show up as execution cost (entry, exit) of the right size.
 3. API security: login, CSRF, sessions, rate limits, password checks, headers, methods.
 4. Calendar, auth helpers, partial fills in the journal, and the edge check statistics.
+5. Stop protection: split detection, the protected / not protected decision, the journal's split rewrite and its
+   migration of an older database, and the broker's protective and closing orders against a fake IB.
 """
 from __future__ import annotations
 
@@ -78,6 +80,266 @@ def test_journal_partial_fills() -> None:
     print("journal partial fills ok")
 
 
+def test_split_ratio() -> None:
+    """A split of an open short, read from the broker's share count and average cost against the journal."""
+    from trading_system.live.service import split_ratio
+
+    r = split_ratio(6831, 455, 1.19394, 1.19394 * 15)                  # 1-for-15; 0.4 share was paid in cash
+    assert r["status"] == "split" and r["ratio"] == 15.0, r
+    assert abs(r["by_shares"] - 6831 / 455) < 1e-12 and abs(r["by_cost"] - 15.0) < 1e-9
+    r = split_ratio(2907, 581, 2.0, 10.0)                              # 1-for-5
+    assert r["status"] == "split" and r["ratio"] == 5.0, r
+    r = split_ratio(6831, 455, 1.19394, 1.19394 * 15 * 0.99)           # live: commission lowers the average cost
+    assert r["status"] == "split" and r["ratio"] == 15.0, r
+    r = split_ratio(500, 1000, 4.0, 2.0)                               # 2-for-1 forward split
+    assert r["status"] == "split" and r["ratio"] == 0.5, r
+    r = split_ratio(300, 450, 3.0, 2.0)                                # 3-for-2
+    assert r["status"] == "split" and abs(r["ratio"] - 2 / 3) < 1e-12, r
+    r = split_ratio(750, 100, 2.0, 15.0)                               # 1-for-7.5: no whole ratio fits, one half does
+    assert r["status"] == "split" and r["ratio"] == 7.5, r
+    assert split_ratio(1000, 1000, 2.0, 30.0)["status"] == "none"      # same share count: nothing happened
+    assert split_ratio(1000, 0, 2.0, 2.0)["status"] == "none"
+    r = split_ratio(1000, 800, 2.0, 2.0)                               # cost unchanged: another size, not a split
+    assert r["status"] == "size" and r["ratio"] is None, r
+    r = split_ratio(6831, 455, 1.0, 10.0)                              # cost says 10, shares say 15: do not guess
+    assert r["status"] == "unclear" and r["ratio"] is None and min(r["candidates"]) == 10.0, r
+    r = split_ratio(100, 1, 1.0, 100.0)                                # one share left: 1-for-99 .. 1-for-102 all fit
+    assert r["status"] == "unclear" and min(r["candidates"]) == 98.5 and max(r["candidates"]) == 102.0, r
+    r = split_ratio(100000, 1000, 1.0, 100.0)                          # enough shares: only 1-for-100 fits
+    assert r["status"] == "split" and r["ratio"] == 100.0, r
+    r = split_ratio(6831, 455, 1.19394, None)                          # no average cost: one estimate only
+    assert r["status"] == "unclear" and r["candidates"] == [6831 / 455], r
+    r = split_ratio(1000, 800, 2.0, 2.5)                               # x1.25 is no plain split ratio
+    assert r["status"] == "unclear" and sorted(r["candidates"]) == [1.25, 1.25], r
+    print("split ratio ok")
+
+
+def test_protection_status() -> None:
+    """Protected = one working stop for exactly the position at the trade's price (+ target), or a full closing order."""
+    from trading_system.live.broker import OrderInfo
+    from trading_system.live.service import protection_status
+
+    def order(role, status, qty, stop=None, limit=None, kind="STP", remaining=None, action="BUY"):
+        return OrderInfo(1, "ABC", action, kind, qty, limit, stop, status, role, 0, remaining)
+
+    stop, target = 2.3505713, 1.2222971
+    pair = [order("stop", "PreSubmitted", 500, 2.35), order("target", "Submitted", 500, None, 1.22, "LMT")]
+    st = protection_status(500, pair, stop, target)
+    assert st["protected"] and st["by"] == "stop" and not st["issues"] and not st["oversize"], st
+    assert st["stop_order"] is pair[0] and st["target_order"] is pair[1]
+    assert protection_status(500, pair[:1], stop, -1.0)["protected"]                   # D2: stop only
+    assert not protection_status(500, pair, stop, -1.0)["protected"]                   # a target the trade has not
+    assert protection_status(500, pair[:1], stop, target)["issues"] == ["no working target order"]
+    for dead in ("Inactive", "Cancelled", "ApiCancelled", "PendingCancel", "PendingSubmit", "ApiPending"):
+        st = protection_status(500, [order("stop", dead, 500, 2.35)], stop, -1.0)
+        assert not st["protected"] and st["stop_order"] is None and st["issues"][0].startswith("no working stop"), st
+    assert not protection_status(500, [], stop, -1.0)["protected"]
+    st = protection_status(337, [order("stop", "Submitted", 5063, 2.35)], stop, -1.0)  # after a 1-for-15 split
+    assert not st["protected"] and st["oversize"], st
+    st = protection_status(500, [order("stop", "Submitted", 300, 2.35)], stop, -1.0)
+    assert not st["protected"] and not st["oversize"], st
+    assert not protection_status(500, [order("stop", "Submitted", 500, 2.30)], stop, -1.0)["protected"]   # price
+    st = protection_status(500, [order("stop", "Submitted", 500, 2.35)] * 2, stop, -1.0)                  # duplicates
+    assert not st["protected"] and st["oversize"] and st["issues"] == ["2 working stop orders"], st
+    assert protection_status(200, [order("stop", "Submitted", 500, 2.35, remaining=200)], stop, -1.0)["protected"]
+    assert not protection_status(500, [order("stop", "Submitted", 500, 2.35, action="SELL")], stop, -1.0)["protected"]
+    assert protection_status(500, [order("stop", "Submitted", 500, 0.4568)], 0.45678, -1.0)["protected"]  # under $1
+    assert not protection_status(500, [order("stop", "Submitted", 500, 0.4570)], 0.45678, -1.0)["protected"]
+    st = protection_status(500, [order("stop", "Submitted", 500, 2.35)], None, -1.0)   # journal without a stop price
+    assert st["protected"] and st["no_reference"], st
+    # a working closing order for the full size (the day-3 market-on-close, a manual cover)
+    moc = order("exit", "Submitted", 500, kind="MOC")
+    st = protection_status(500, [moc], stop, target)
+    assert st["protected"] and st["by"] == "closing" and not st["leftovers"], st
+    st = protection_status(500, [moc, pair[0]], stop, target)
+    assert st["by"] == "closing" and st["leftovers"] == [pair[0]], st                  # the stop could fill as well
+    assert protection_status(500, [order("manual", "PreSubmitted", 500, kind="MKT")], stop, -1.0)["by"] == "closing"
+    assert not protection_status(500, [order("exit", "Submitted", 300, kind="MOC")], stop, -1.0)["protected"]
+    assert not protection_status(500, [order("exit", "PendingSubmit", 500, kind="MOC")], stop, -1.0)["protected"]
+    assert not protection_status(500, [order("exit", "Inactive", 500, kind="MOC")], stop, -1.0)["protected"]
+    print("protection status ok")
+
+
+def test_journal_split() -> None:
+    """The journal's split rewrite: post-split terms, P&L already booked unchanged, the trade then closes as usual."""
+    with tempfile.TemporaryDirectory() as d:
+        j = Journal(Path(d) / "j.db")
+        tid, _, _ = j.record_entry_fill("ABC", "2026-10-20", 1.20, 6831, {"stop": 1.50, "target": 0.78})
+        j.set_borrow_base(tid, 6831 * 1.10)
+        j.twin_add("2026-10-20", "ABC", "S5b", 1.0, "pending", "", 0.05, 6831.0, 1.21, 1.5)
+        j.twin_link_fill("2026-10-20", "ABC", tid, 6831.0)
+        tw = j.twin_rows()[0]
+        j.twin_update(tw["id"], status="open", m_entry=1.20, m_stop=1.50, m_target=0.78, m_mark=1.10, a_mark=1.10)
+        res = j.apply_split(tid, 15.0, 455, cash_pnl=0.4 * (18.0 - 16.5))               # 6831 / 15 = 455.4
+        t = j.open_trades()[0]
+        assert res["old"]["shares"] == 6831 and res["new"]["shares"] == 455 == t["shares"]
+        assert abs(t["entry_price"] - 18.0) < 1e-9 and abs(t["stop"] - 22.5) < 1e-9 and abs(t["target"] - 11.7) < 1e-9
+        assert abs(t["borrow_base"] - 455 * 15 * 1.10) < 1e-6 and t["split_ratio"] == 15.0
+        assert abs(t["pnl"] - 0.6) < 1e-9 and abs(t["split_cash"] - 0.6) < 1e-9 and (t["exit_shares"] or 0.0) == 0.0
+        tw = j.twin_rows()[0]
+        assert abs(tw["shares"] - 455.4) < 1e-9 and abs(tw["m_stop"] - 22.5) < 1e-9 and abs(tw["m_mark"] - 16.5) < 1e-9
+        assert abs(tw["m_target"] - 11.7) < 1e-9 and abs(tw["plan_price"] - 18.15) < 1e-9
+        r = j.record_exit_fill("ABC", "2026-10-23", 16.0, 455, "time exit")
+        assert r["closed"] and abs(r["pnl"] - (0.6 + 455 * 2.0)) < 1e-6 and j.last_exit_date("ABC") == "2026-10-23"
+        # partly bought back before the split: that P&L stays, the broker's shares close the trade
+        tid, _, _ = j.record_entry_fill("XYZ", "2026-10-20", 2.0, 1000, {"stop": 2.5, "target": -1.0})
+        assert abs(j.record_exit_fill("XYZ", "2026-10-21", 1.5, 400, "target")["pnl"] - 200.0) < 1e-9
+        j.apply_split(tid, 5.0, 120)                                                    # 600 open -> 120
+        t = j.open_trades()[0]
+        assert abs(t["shares"] - 200) < 1e-9 and abs(t["exit_shares"] - 80) < 1e-9 and t["target"] == -1.0
+        assert abs(t["pnl"] - 200.0) < 1e-9 and abs(t["exit_price"] - 7.5) < 1e-9 and abs(t["stop"] - 12.5) < 1e-9
+        r = j.record_exit_fill("XYZ", "2026-10-23", 9.0, 120, "time exit")
+        assert r["closed"] and abs(r["pnl"] - (200.0 + 120 * 1.0)) < 1e-6
+        assert j.apply_split(tid, 2.0, 100) is None and j.apply_split(999, 2.0, 100) is None   # closed / unknown
+    print("journal split ok")
+
+
+def test_journal_migration() -> None:
+    """A database written before the split columns existed opens in place and its trades read as before."""
+    import sqlite3
+
+    with tempfile.TemporaryDirectory() as d:
+        path = Path(d) / "old.db"
+        db = sqlite3.connect(str(path))
+        db.executescript("""
+            CREATE TABLE trades (id INTEGER PRIMARY KEY AUTOINCREMENT, symbol TEXT NOT NULL, entry_date TEXT NOT NULL,
+                entry_price REAL, shares REAL NOT NULL, notional REAL, stop REAL, target REAL, score REAL, setups TEXT,
+                status TEXT NOT NULL, exit_date TEXT, exit_price REAL, exit_reason TEXT, pnl REAL,
+                exit_shares REAL DEFAULT 0);
+            INSERT INTO trades (symbol, entry_date, entry_price, shares, notional, stop, target, score, setups, status,
+                exit_date, exit_price, exit_reason, pnl, exit_shares)
+                VALUES ('OLD', '2026-10-01', 4.0, 500, 2000, 5.0, 2.6, 1.5, 'S5b', 'closed', '2026-10-06', 3.0,
+                        'time exit', 500.0, 500);
+            INSERT INTO trades (symbol, entry_date, entry_price, shares, notional, stop, target, score, setups, status)
+                VALUES ('OPN', '2026-10-05', 2.0, 300, 600, 2.4, -1.0, 0.7, 'D2', 'open');
+        """)
+        db.commit()
+        db.close()
+        before = {r[0]: r for r in sqlite3.connect(str(path)).execute(
+            "SELECT symbol, entry_price, shares, stop, target, status, pnl, exit_shares FROM trades")}
+        j = Journal(path)
+        j2 = Journal(path)                                                               # a second start changes nothing
+        rows = {t["symbol"]: t for t in j2.trades_since("0000-01-01")}
+        for sym, old in before.items():
+            t = rows[sym]
+            assert (t["entry_price"], t["shares"], t["stop"], t["target"], t["status"], t["pnl"]) == (
+                old[1], old[2], old[3], old[4], old[5], old[6]), (sym, t)
+            assert t["split_ratio"] is None and (t["split_cash"] or 0.0) == 0.0 and (t["borrow_fee"] or 0.0) == 0.0
+        assert rows["OLD"]["tier"] == "GAP" and rows["OPN"]["tier"] == "D2"
+        assert abs(j.realized_net_since("0000-01-01") - 500.0) < 1e-9 and j.last_exit_date("OLD") == "2026-10-06"
+        assert [t["symbol"] for t in j.open_trades()] == ["OPN"]
+        r = j.record_exit_fill("OPN", "2026-10-08", 1.5, 300, "time exit")
+        assert r["closed"] and abs(r["pnl"] - 150.0) < 1e-9
+    print("journal migration ok")
+
+
+def test_protective_orders(tmp: Path) -> None:
+    """IBKRBroker.place_protective / cancel_orders / cover against a fake IB: the orders sent, and what happens when
+    IBKR does not take them."""
+    from types import SimpleNamespace
+
+    from trading_system.live.borrow import BorrowTable
+    from trading_system.live.broker import IBKRBroker
+
+    class _Order(SimpleNamespace):
+        def __init__(self, **kw):
+            base = dict(orderId=0, action="", totalQuantity=0.0, orderType="", lmtPrice=1.7976931348623157e308,
+                        auxPrice=1.7976931348623157e308, tif="", ocaGroup="", ocaType=0, orderRef="", transmit=True,
+                        parentId=0, account="")
+            base.update(kw)
+            super().__init__(**base)
+
+    class _FakeIB:
+        def __init__(self, accept=lambda order: "Submitted"):
+            self._req, self.accept, self.trades, self.cancelled = 700, accept, [], []
+            self.client = SimpleNamespace(getReqId=self._next_id)
+
+        def _next_id(self) -> int:
+            self._req += 1
+            return self._req
+
+        def isConnected(self) -> bool:
+            return True
+
+        async def qualifyContractsAsync(self, *contracts):
+            return list(contracts)
+
+        def placeOrder(self, contract, order):
+            if not order.orderId:
+                order.orderId = self._next_id()
+            tr = SimpleNamespace(contract=contract, order=order,
+                                 orderStatus=SimpleNamespace(status=self.accept(order), filled=0.0))
+            self.trades.append(tr)
+            return tr
+
+        def cancelOrder(self, order):
+            self.cancelled.append(order.orderId)
+            for tr in self.trades:
+                if tr.order.orderId == order.orderId:
+                    tr.orderStatus.status = "Cancelled"
+
+        def openTrades(self):
+            return [t for t in self.trades if t.orderStatus.status not in ("Cancelled", "Filled", "Inactive")]
+
+    ib_async = sys.modules.get("ib_async")
+    sys.modules["ib_async"] = SimpleNamespace(Order=_Order, Stock=lambda s, e, c: SimpleNamespace(symbol=s))
+    try:
+        cfg = LiveConfig(mode="paper", data_dir=str(tmp), secrets_path=str(tmp / "s.json"))
+        cfg.validate()
+        brk = IBKRBroker(cfg, readonly=False, borrow=BorrowTable(tmp / "usa.txt"))
+        brk.account_id = "DU999999"
+
+        async def no_wait(_):
+            return None
+
+        real_sleep, asyncio.sleep = asyncio.sleep, no_wait
+        try:
+            brk.ib = ib = _FakeIB()
+            info = asyncio.run(brk.place_protective("GAPSYM", 337, 22.3864, 11.6409))
+            stop, target = [t.order for t in ib.trades]
+            assert (stop.action, stop.orderType, stop.tif, stop.totalQuantity, stop.auxPrice) == ("BUY", "STP", "GTC", 337, 22.39)
+            assert (target.orderType, target.tif, target.totalQuantity, target.lmtPrice) == ("LMT", "GTC", 337, 11.64)
+            assert stop.ocaGroup and stop.ocaGroup == target.ocaGroup and stop.parentId == 0 and stop.orderRef == "gs-stop"
+            assert info.role == "stop" and info.quantity == 337 and info.status == "Submitted"
+            orders = asyncio.run(brk.open_orders())
+            assert [(o.role, o.remaining, o.stop_price, o.limit_price) for o in orders] == [
+                ("stop", 337.0, 22.39, None), ("target", 337.0, None, 11.64)]
+            assert asyncio.run(brk.cancel_orders("GAPSYM")) == (2, True) and not ib.openTrades()
+
+            brk.ib = ib = _FakeIB()                                                     # D2: a stop and nothing else
+            asyncio.run(brk.place_protective("D2SYM", 300, 5.01, -1.0))
+            assert len(ib.trades) == 1 and ib.trades[0].order.ocaGroup == ""
+
+            for state in ("Inactive", "Cancelled", "PendingSubmit"):                    # rejected / never acknowledged
+                brk.ib = ib = _FakeIB(accept=lambda o, s=state: s if o.orderType == "STP" else "Submitted")
+                try:
+                    asyncio.run(brk.place_protective("GAPSYM", 337, 22.3864, 11.6409))
+                    raise AssertionError("a stop that is not working must raise")
+                except RuntimeError:
+                    pass
+                assert not ib.openTrades()                                              # nothing is left behind
+
+            brk.ib = ib = _FakeIB()
+            c = asyncio.run(brk.cover("GAPSYM", -337, "MOC"))
+            assert c.role == "exit" and ib.trades[0].order.orderRef == "gs-exit" and ib.trades[0].order.orderType == "MOC"
+            c = asyncio.run(brk.cover("GAPSYM", -337, "MKT", ref="gs-exit"))            # a time exit sent at market
+            assert c.role == "exit" and ib.trades[1].order.orderType == "MKT"
+            brk.ib = ib = _FakeIB(accept=lambda o: "Inactive")                          # the closing order is rejected
+            try:
+                asyncio.run(brk.cover("GAPSYM", -337, "MOC"))
+                raise AssertionError("a rejected closing order must raise")
+            except RuntimeError:
+                pass
+        finally:
+            asyncio.sleep = real_sleep
+    finally:
+        if ib_async is None:
+            sys.modules.pop("ib_async", None)
+        else:
+            sys.modules["ib_async"] = ib_async
+    print("protective orders ok")
+
+
 def _fake_rows(rets: np.ndarray, scores: np.ndarray, model: PerBetModel) -> list[dict]:
     """Closed shadow twins with the given net returns (1 share at $1, so P&L = return)."""
     return [{"id": i, "status": "closed", "kind": "shadow", "m_entry": 1.0, "m_exit": 1.0 - r, "m_mark": 1.0,
@@ -114,17 +376,26 @@ def test_perbet_sizing() -> None:
     cfg.validate()
     acct = AccountInfo("U0", 100_000.0, 100_000.0, 0.0, float("inf"))
 
-    def bet(score: float, dollar_vol: float = 1e9, peak_adj: float | None = None):
-        sig = SimpleNamespace(score=score, dollar_vol=dollar_vol, ref_close=5.0)
-        return size_bet(cfg, sig, 5.0, acct, peak_adj=peak_adj, realized_ytd=0.0, model=model)
+    def bet(score: float, dollar_vol: float = 1e9, peak_adj: float | None = None, d2: bool = False,
+            excess_liq: float = float("inf")):
+        Acct = AccountInfo("U0", 100_000.0, 100_000.0, 0.0, excess_liq)
+        sig = SimpleNamespace(score=score, dollar_vol=dollar_vol, ref_close=5.0, d2=d2)
+        return size_bet(cfg, sig, 5.0, Acct, peak_adj=peak_adj, realized_ytd=0.0, model=model)
 
     sizes = []
     for score in (0.5, 1.5, 3.4):
         d = bet(score)
-        assert abs(d.fraction - model.fraction(score) / 6) < 1e-12 and d.capped_by == "none", (score, d)
+        assert abs(d.fraction - model.fraction(score, is_d2=False) / 6) < 1e-12 and d.capped_by == "none", (score, d)
         assert abs(bet(score, peak_adj=100_000 / 0.7).fraction - d.fraction) < 1e-12   # no brake: 30% down, same bet
         sizes.append(d.fraction)
     assert sizes[0] < sizes[1] < sizes[2]   # stronger setups get more
+
+    d_d2 = bet(0.7, d2=True)
+    assert abs(d_d2.fraction - model.fraction(0.7, is_d2=True) / 6) < 1e-12 and d_d2.capped_by == "none", d_d2
+    assert abs(bet(0.7, peak_adj=100_000 / 0.7, d2=True).fraction - d_d2.fraction) < 1e-12
+    d_margin = bet(0.7, d2=True, excess_liq=2_500.0)
+    assert d_margin.capped_by == "margin" and abs(d_margin.notional - 2_000.0) < 1e-6, d_margin
+
     cfg.sizing.kelly_mult = 1.0
     d = bet(3.4)
     assert d.capped_by == "max per short" and abs(d.fraction - cfg.sizing.max_position_pct) < 1e-12
@@ -140,7 +411,8 @@ def test_perbet_sizing() -> None:
         except ValueError:
             continue
         raise AssertionError(f"config should be rejected: {bad}")
-    print("per-bet sizing ok: 1/6 Kelly = " + ", ".join(f"{f:.1%}" for f in sizes) + " for weak / typical / strong")
+    print("per-bet sizing ok: 1/6 Kelly 100%+ = " + ", ".join(f"{f:.1%}" for f in sizes)
+          + f", D2 = {d_d2.fraction:.1%}")
 
 
 def test_house_sizing(tmp: Path) -> None:
@@ -214,7 +486,11 @@ def test_demo_matches_backtest(cfg, sim, service) -> None:
     assert eq_diff < 1e-6, eq_diff
     jt = pd.DataFrame(service.journal.recent_trades(10_000))
     assert int((jt["status"] == "closed").sum()) == len(a)
-    print(f"demo parity ok: {len(a)} trades, max equity diff ${eq_diff:.2e}, "
+    n_d2 = int(a["setups"].str.contains("D2", na=False).sum())
+    n_100 = len(a) - n_d2
+    assert n_100 > 200 and n_d2 > 40, (n_100, n_d2)
+    assert service.problem == "", service.problem
+    print(f"demo parity ok: {len(a)} combined trades ({n_100} 100%+ + {n_d2} D2), max equity diff ${eq_diff:.2e}, "
           f"after-tax CAGR {live['cagr']:.2%} vs {ref['cagr']:.2%}")
 
 
@@ -380,680 +656,164 @@ def test_api(cfg, service, journal) -> None:
     print("api security ok")
 
 
-def test_bwb_demo_and_dual_strategy_api(tmp: Path, gs_service, gs_journal) -> None:
-    from fastapi.testclient import TestClient
-
-    from trading_system.live.auth import AuthStore
-    from trading_system.live.bwb_broker import SimBwbBroker, load_clean_bwb_panel
-    from trading_system.live.bwb_service import BwbBotService
-    from trading_system.live.bwb_strategy import BwbMarketSnapshot, build_bwb_plan, settle_bwb
-    from trading_system.live.web_server import create_app
-
-    cfg = LiveConfig(mode="demo", data_dir=str(tmp), secrets_path=str(tmp / "s.json"),
-                     demo_start="2018-01-02", demo_seconds_per_day=0.0, initial_capital=100_000.0)
-    cfg.bwb.initial_capital = 100_000.0
-    cfg.bwb.sizing_mode = "earned_ramp"
+def test_legacy_100pct_only_parity(tmp: Path) -> None:
+    """When enable_d2 = False, the service reproduces the original 275-trade 100%+-only 2026 YTD backtest."""
+    cfg = LiveConfig(mode="demo", data_dir=str(tmp), secrets_path=str(tmp / "s.json"), demo_start="2026-01-01",
+                     demo_seconds_per_day=0, enable_d2=False)
     cfg.validate()
-
-    bwb_broker = SimBwbBroker(cfg, start_date="2018-01-02")
-    bwb_journal = Journal(tmp / "bwb-demo.db")
-    bwb_service = BwbBotService(cfg, bwb_broker, bwb_journal, Notifier(cfg, {}))
-    asyncio.run(bwb_service.run_demo(seconds_per_day=0.0, loop=False))
-
-    eq_rows = bwb_journal.equity(limit=5000)
-    bot_eq = np.array([r["nlv"] for r in eq_rows])
-    df = load_clean_bwb_panel()
-    sub = df.loc[df.index >= pd.Timestamp("2018-01-02")]
-    assert len(bot_eq) == len(sub) > 2000
-
-    w = 100_000.0
-    ref_eq = np.empty(len(sub))
-    for i in range(len(sub)):
-        row = sub.iloc[i]
-        f_t = ((0.05 + 0.025 * np.clip((w / 100000.0 - 0.85) / 0.15, 0.0, 1.0))
-               if w <= 100_000.0 else min(0.20, (0.075 * 100_000.0 + 0.50 * (w - 100_000.0)) / w))
-        sn = BwbMarketSnapshot(
-            day=str(sub.index[i].date()), spot_open=float(row["S_clean"]), spot_close=float(row["C_clean"]),
-            spot_mark=float(row["C_clean"]), iv1d=float(row["iv1d_clean"]), vix_open=float(row["vix_o_clean"]),
-            vix_prev_close=float(row["vix_prev_clean"]), vix1d_prev_close=float(row["vix1d_prev_clean"]),
-            iv1d_morning_pct=float(row["iv1d_clean_pct"]), rf_annual=float(row["rf_ann"]),
-            rf_daily=float(row["rf_daily"]), f1_pass=bool(row["f1_clean"]), f1_reason=""
-        )
-        pl = build_bwb_plan(sn, cfg.bwb, equity=w)
-        st = settle_bwb(pl, float(row["C_clean"]), 1.0)
-        f_eff = f_t if bool(row["f1_clean"]) else 0.0
-        w = w * (1.0 + float(row["rf_daily"]) + f_eff * st.ret_on_risk)
-        ref_eq[i] = w
-
-    max_diff = float(np.max(np.abs(bot_eq - ref_eq)))
-    assert max_diff < 1e-6, max_diff
-    rep = bwb_service.report_view()
-    assert rep["edge"]["n"] > 1500 and rep["edge"]["verdict"] == "ok" and rep["execution"]["verdict"] == "ok"
-    au0 = rep["bwb_audit"]
-    assert au0["n_filled"] == rep["edge"]["n"] and au0["verdict"] == "ok"
-    assert abs(au0["model_error_pct"]) < 1e-12 and abs(au0["extra_slip_pct"]) < 1e-12
-
-    # Verify Dual-Strategy API (/api/overview + ?strategy=gapshort vs ?strategy=bwb)
-    gs_journal.set("paused", "0")
-    bwb_journal.set("paused", "0")
-    app = create_app(gs_service, cfg, AuthStore(gs_journal, hash_password(PASSWORD)), bwb_service=bwb_service)
-    c = TestClient(app, base_url="https://testserver")
-    c.get("/")
-    csrf = c.cookies.get(CSRF_COOKIE)
-    assert c.post("/api/login", json={"password": PASSWORD}, headers={"X-CSRF-Token": csrf}).status_code == 200
-    csrf = c.cookies.get(CSRF_COOKIE)
-
-    ov = c.get("/api/overview").json()
-    assert ov["combined"]["initial_capital"] == 200_000.0
-    assert "gapshort" in ov["strategies"] and "bwb" in ov["strategies"]
-    assert ov["strategies"]["gapshort"]["status"]["initial_capital"] == 100_000.0
-    assert ov["strategies"]["bwb"]["status"]["initial_capital"] == 100_000.0
-    assert ov["strategies"]["bwb"]["status"]["net_liquidation"] > 2_000_000.0
-    assert "bwb_audit" in c.get("/api/report?strategy=bwb").json()
-    assert "bwb_audit" not in c.get("/api/report?strategy=gapshort").json()
-
-    # Independent strategy pause/resume controls
-    assert c.post("/api/pause?strategy=bwb", headers={"X-CSRF-Token": csrf}).status_code == 200
-    assert bwb_journal.get("paused") == "1" and gs_journal.get("paused") == "0"
-    assert c.post("/api/resume?strategy=bwb", headers={"X-CSRF-Token": csrf}).status_code == 200
-    assert bwb_journal.get("paused") == "0"
-    assert c.get("/api/status?strategy=invalid").status_code == 422
-
-    # Verify Yearly House-Money ("yearly_house") Jan-1 principal lock & Shared-Capital 95% margin guard
-    from trading_system.live.bwb_strategy import compute_earned_kelly_fraction, size_bwb_bet
-    from trading_system.live.config import BwbSettings
-
-    cfg_yh = BwbSettings(sizing_mode="yearly_house", isolated_capital=False, max_combined_margin_pct=0.95)
-    # At the start of a new year ($400k equity == $400k Jan-1 anchor), yearly_house resets to 7.5% base
-    f_jan1 = compute_earned_kelly_fraction(400_000.0, 100_000.0, 400_000.0, cfg_yh, year_start_equity=400_000.0)
-    assert abs(f_jan1 - 0.075) < 1e-9, f_jan1
-    # Once up +42.5% above the $400k Jan-1 anchor ($570k), yearly_house reaches the 20.0% cap
-    f_up = compute_earned_kelly_fraction(570_000.0, 100_000.0, 570_000.0, cfg_yh, year_start_equity=400_000.0)
-    assert abs(f_up - 0.200) < 1e-9, f_up
-    # When Gap Short is using 85% FINRA 4210 margin, the 95% shared-margin guard clips BWB from 20.0% to 10.0%
-    sz_guarded = size_bwb_bet(570_000.0, 570_000.0, pl, cfg_yh, discrete_contracts=False,
-                              year_start_equity=400_000.0, other_margin_used_pct=0.85)
-    assert abs(sz_guarded.collat_fraction - 0.100) < 1e-9 and "95% shared-margin guard" in sz_guarded.note, sz_guarded
-
-    # Verify /api/overview in Shared Capital mode (isolated_capital = False on both strategies)
-    cfg.isolated_capital = False
-    cfg.bwb.isolated_capital = False
-    cfg.bwb.sizing_mode = "yearly_house"
-    bwb_service.peer_service = gs_service
-    ov_shared = c.get("/api/overview").json()
-    assert ov_shared["combined"]["shared_capital"] is True
-    assert ov_shared["combined"]["initial_capital"] == 100_000.0
-
-    print(f"bwb demo, yearly_house & shared-capital api ok: {len(bot_eq)} days, {rep['edge']['n']} BWB trades, "
-          f"max diff ${max_diff:.2e}, final $100k -> ${bot_eq[-1]:,.2f}")
+    sim = SimBroker(cfg)
+    svc = BotService(cfg, sim, Journal(tmp / "legacy.db"), Notifier(cfg, {}))
+    asyncio.run(svc.run_demo(seconds_per_day=0, loop=False))
+    live = sim.mock.summarize_performance()
+    ref = sim.adp.run_replay(sim.engine_cfg, start_date=cfg.demo_start).summarize_performance()
+    a = live["trades_df"].sort_values(["entry_day_idx", "ticker_idx"]).reset_index(drop=True)
+    b = ref["trades_df"].sort_values(["entry_day_idx", "ticker_idx"]).reset_index(drop=True)
+    assert len(a) == len(b) == 275, (len(a), len(b))
+    assert not a["setups"].str.contains("D2", na=False).any()
+    eq_diff = float(np.max(np.abs(live["equity_series"].to_numpy() - ref["equity_series"].to_numpy())))
+    assert eq_diff < 1e-6, eq_diff
+    print(f"legacy 100%-only parity ok: {len(a)} trades, max equity diff ${eq_diff:.2e}")
 
 
-def test_bwb_live_premium_audit_and_guards(tmp: Path) -> None:
-    """Verifies Model Error vs Extra Slippage decomposition, min-credit gate, 10:30 cancel guard, and shadow quotes."""
-    from types import ModuleType, SimpleNamespace
+def test_d2_priority_brackets_and_perbet_demo(tmp: Path) -> None:
+    """Verifies 100%+ slot priority over D2, 2-leg D2 IBKR brackets, and 1/6 per-bet Kelly demo parity."""
+    from types import SimpleNamespace
 
-    from trading_system.live.bwb_broker import IBKRBwbBroker, SimBwbBroker
-    from trading_system.live.bwb_service import BwbBotService
-    from trading_system.live.bwb_strategy import BwbMarketSnapshot, build_bwb_plan
-
-    async def _run_bwb_slice(svc: BwbBotService, sim_b: SimBwbBroker) -> None:
-        while not sim_b.finished:
-            sim_b.begin_day()
-            await svc.decision_cycle(allow_entries=True)
-            sim_b.end_day()
-            await svc.reconcile()
-
-    # 1. Decomposed Haircut: -40 bps Wrong Model + -25 bps Extra Slippage = -65 bps total haircut
-    cfg1 = LiveConfig(mode="demo", data_dir=str(tmp), secrets_path=str(tmp / "s.json"),
-                      demo_start="2026-01-02", demo_seconds_per_day=0.0)
-    cfg1.validate()
-    sim1 = SimBwbBroker(cfg1, start_date="2026-01-02", end_date="2026-06-30")
-    sim1.quote_haircut_pct_of_risk = -0.0040   # live 10:30 mid is 40 bps of W_risk below model mid
-    sim1.extra_slip_pct_of_risk = 0.0025       # fills 25 bps of W_risk worse than live quote est_net
-    j1 = Journal(tmp / "bwb-haircut.db")
-    svc1 = BwbBotService(cfg1, sim1, j1, Notifier(cfg1, {}))
-    asyncio.run(_run_bwb_slice(svc1, sim1))
-
-    rep1 = svc1.report_view()
-    au1 = rep1["bwb_audit"]
-    assert au1["n_filled"] > 50 and not au1["using_shadow_quotes"], au1
-    assert abs(au1["model_error_pct"] - (-0.0040)) < 1e-9, au1
-    assert abs(au1["extra_slip_pct"] - (-0.0025)) < 1e-9, au1
-    assert abs(au1["total_haircut_pct"] - (-0.0065)) < 1e-9, au1
-    assert abs(au1["true_edge_pct"] - (au1["actual_net_pct"] + au1["hist_payoff_cons_pct"])) < 1e-12
-    assert au1["verdict"] == "watch" and 0.05 < au1["recommended_max_collat_pct"] < cfg1.bwb.max_collat_pct, au1
-    assert abs(rep1["execution"]["gap"] - (-0.0065)) < 1e-6, rep1["execution"]
-
-    # 2. Pre-trade minimum net credit gate blocks negative/zero-edge entries (skipped_low_credit)
-    cfg2 = LiveConfig(mode="demo", data_dir=str(tmp), secrets_path=str(tmp / "s.json"),
-                      demo_start="2026-01-02", demo_seconds_per_day=0.0)
-    cfg2.bwb.min_net_credit_pct = 0.0185
-    cfg2.validate()
-    sim2 = SimBwbBroker(cfg2, start_date="2026-01-02", end_date="2026-04-30")
-    sim2.quote_haircut_pct_of_risk = -0.0170   # pushes est_net below 1.85% floor and <= 1.50% break-even
-    j2 = Journal(tmp / "bwb-floor-block.db")
-    svc2 = BwbBotService(cfg2, sim2, j2, Notifier(cfg2, {}))
-    asyncio.run(_run_bwb_slice(svc2, sim2))
-    au2 = svc2.report_view()["bwb_audit"]
-    assert au2["n_filled"] == 0 and au2["skipped_low_credit"] > 20, au2
-    assert len(j2.recent_trades(100)) == 0
-
-    # If the floor is disabled (0.001) and those sub-breakeven fills go through, audit immediately flags 'bad'
-    cfg2b = LiveConfig(mode="demo", data_dir=str(tmp), secrets_path=str(tmp / "s.json"),
-                       demo_start="2026-01-02", demo_seconds_per_day=0.0)
-    cfg2b.bwb.min_net_credit_pct = 0.001
-    cfg2b.validate()
-    sim2b = SimBwbBroker(cfg2b, start_date="2026-01-02", end_date="2026-04-30")
-    sim2b.quote_haircut_pct_of_risk = -0.0170
-    svc2b = BwbBotService(cfg2b, sim2b, Journal(tmp / "bwb-bad-edge.db"), Notifier(cfg2b, {}))
-    asyncio.run(_run_bwb_slice(svc2b, sim2b))
-    au2b = svc2b.report_view()["bwb_audit"]
-    assert au2b["verdict"] == "bad" and au2b["true_edge_pct"] <= 0.0 and au2b["recommended_max_collat_pct"] == 0.0, au2b
-
-    # 3. Unfilled 10:30 AM timeout cancellation guard (never leaves hanging limit orders open)
-    cfg3 = LiveConfig(mode="demo", data_dir=str(tmp), secrets_path=str(tmp / "s.json"),
-                      demo_start="2026-01-02", demo_seconds_per_day=0.0)
-    cfg3.validate()
-    sim3 = SimBwbBroker(cfg3, start_date="2026-01-02", end_date="2026-03-31")
-    sim3.simulate_timeout_unfilled = True
-    j3 = Journal(tmp / "bwb-timeout.db")
-    svc3 = BwbBotService(cfg3, sim3, j3, Notifier(cfg3, {}))
-    asyncio.run(_run_bwb_slice(svc3, sim3))
-    au3 = svc3.report_view()["bwb_audit"]
-    assert au3["n_filled"] == 0 and au3["unfilled_cancelled"] > 20 and len(j3.recent_trades(100)) == 0, au3
-
-    # 4. Shadow mode logs live 10:30 AM option quotes without sending any orders
-    cfg4 = LiveConfig(mode="shadow", data_dir=str(tmp), secrets_path=str(tmp / "s.json"),
-                      demo_start="2026-01-02", demo_seconds_per_day=0.0)
-    cfg4.validate()
-    sim4 = SimBwbBroker(cfg4, start_date="2026-01-02", end_date="2026-04-30")
-    sim4.quote_haircut_pct_of_risk = -0.0030
-    svc4 = BwbBotService(cfg4, sim4, Journal(tmp / "bwb-shadow.db"), Notifier(cfg4, {}))
-    asyncio.run(_run_bwb_slice(svc4, sim4))
-    au4 = svc4.report_view()["bwb_audit"]
-    assert au4["using_shadow_quotes"] is True and au4["n_filled"] == 0 and au4["n_quoted"] > 20, au4
-    assert abs(au4["model_error_pct"] - (-0.0030)) < 1e-9, au4
-
-    # 5. IBKRBwbBroker unit check: live NBBO quote extraction, 2-step limit + timeout cancel, and leg cashflow math
-    had_ib_async = "ib_async" in sys.modules
-    if not had_ib_async:
-        fake_mod = ModuleType("ib_async")
-        fake_mod.Option = lambda *a, **kw: SimpleNamespace(args=a, kwargs=kw, conId=int(a[2]))
-        fake_mod.ComboLeg = lambda **kw: SimpleNamespace(**kw)
-        fake_mod.Contract = lambda **kw: SimpleNamespace(**kw)
-        fake_mod.Order = lambda **kw: SimpleNamespace(orderId=99, **kw)
-        sys.modules["ib_async"] = fake_mod
-    try:
-        cfg_ib = LiveConfig(mode="paper", data_dir=str(tmp), secrets_path=str(tmp / "s.json"))
-        cfg_ib.bwb.entry_timeout_sec = 5
-        cfg_ib.validate()
-        ib_brk = IBKRBwbBroker(cfg_ib, readonly=False)
-        ib_brk.account_id = "DU123456"
-
-        snap = BwbMarketSnapshot(
-            day="2026-10-26", spot_open=5800.0, spot_close=None, spot_mark=5800.0,
-            iv1d=0.115, vix_open=15.0, vix_prev_close=15.5, vix1d_prev_close=11.0,
-            iv1d_morning_pct=11.5, rf_annual=0.045, rf_daily=0.045 / 252.0,
-            f1_pass=True, f1_reason="F1 pass",
-        )
-        plan = build_bwb_plan(snap, cfg_ib.bwb, equity=100_000.0)
-
-        class _FakeIB:
-            def __init__(self, fill_mode: str, quote_mode: str = "live"):
-                self.fill_mode = fill_mode
-                self.quote_mode = quote_mode
-                self.mdt = 1
-                self.cancelled = 0
-                self.mkt_cancelled = 0
-                self.placed_limits: list[float] = []
-                self.placed_bags: list = []
-                self._leg_seq = 0
-
-            def isConnected(self) -> bool:
-                return True
-
-            def reqMarketDataType(self, mdt: int) -> None:
-                self.mdt = int(mdt)
-
-            async def qualifyContractsAsync(self, *contracts):
-                for c in contracts:
-                    assert c.args[4] == "CBOE", c.args
-                    c.conId = int(c.args[2])
-
-            def reqMktData(self, _contract, *_a):
-                idx = self._leg_seq % 3
-                self._leg_seq += 1
-                # K_hi: 9.90/10.10 (mid 10.0), K_mid: 6.45/6.55 (mid 6.5), K_lo: 1.45/1.55 (mid 1.5)
-                # Combo live mid = 2*(6.5) - 10.0 - 1.5 = +1.50 pts
-                quotes = [(9.90, 10.10), (6.45, 6.55), (1.45, 1.55)]
-                b, a = quotes[idx]
-                if self.quote_mode == "none":
-                    return SimpleNamespace(bid=float("nan"), ask=float("nan"), delayedBid=float("nan"), delayedAsk=float("nan"))
-                if self.quote_mode == "delayed":
-                    if self.mdt == 1:
-                        return SimpleNamespace(bid=float("nan"), ask=float("nan"))
-                    return SimpleNamespace(bid=float("nan"), ask=float("nan"), delayedBid=b, delayedAsk=a)
-                return SimpleNamespace(bid=b, ask=a)
-
-            def cancelMktData(self, _contract) -> None:
-                self.mkt_cancelled += 1
-
-            def placeOrder(self, bag, order):
-                self.placed_bags.append(bag)
-                self.placed_limits.append(float(order.lmtPrice))
-                if self.fill_mode == "timeout":
-                    return SimpleNamespace(
-                        isDone=lambda: self.cancelled > 0,
-                        orderStatus=SimpleNamespace(filled=0.0, avgFillPrice=0.0, status="Cancelled", whyHeld=""),
-                        fills=[],
-                    )
-                fills = [
-                    SimpleNamespace(
-                        contract=SimpleNamespace(secType="OPT"),
-                        execution=SimpleNamespace(shares=2.0, price=10.02, side="BOT"),
-                        commissionReport=SimpleNamespace(commission=2.70),
-                    ),
-                    SimpleNamespace(
-                        contract=SimpleNamespace(secType="OPT"),
-                        execution=SimpleNamespace(shares=4.0, price=6.48, side="SLD"),
-                        commissionReport=SimpleNamespace(commission=5.40),
-                    ),
-                    SimpleNamespace(
-                        contract=SimpleNamespace(secType="OPT"),
-                        execution=SimpleNamespace(shares=2.0, price=1.50, side="BOT"),
-                        commissionReport=SimpleNamespace(commission=2.70),
-                    ),
-                ]
-                return SimpleNamespace(
-                    isDone=lambda: True,
-                    orderStatus=SimpleNamespace(filled=2.0, avgFillPrice=-1.44, status="Filled", whyHeld=""),
-                    fills=fills,
-                )
-
-            def cancelOrder(self, _order):
-                self.cancelled += 1
-
-        ib_brk.ib = _FakeIB("filled")
-        q_ib = asyncio.run(ib_brk.quote_bwb_spread(plan))
-        assert q_ib.source == "ibkr_nbbo" and abs(q_ib.live_mid_credit_pts - 1.50) < 1e-9, q_ib
-        res_fill = asyncio.run(ib_brk.place_bwb_spread(plan, 2.0, "SPXW test", quote=q_ib, min_credit_pts=0.80))
-        # Gross = (4*6.48 - 2*10.02 - 2*1.50) / 2 = (25.92 - 20.04 - 3.00) / 2 = 1.44 pts; comm = $10.80 => 0.054 pts
-        assert res_fill.filled and abs(res_fill.gross_credit_pts - 1.44) < 1e-9, res_fill
-        assert abs(res_fill.net_credit_pts - (1.44 - 0.054)) < 1e-9, res_fill
-        assert ib_brk.ib.placed_bags[0].exchange == "CBOE"
-        assert all(leg.exchange == "CBOE" for leg in ib_brk.ib.placed_bags[0].comboLegs)
-
-        # Timeout test + delayed OPRA fallback + model_fallback abort (speed up asyncio.sleep inside test)
-        orig_sleep = asyncio.sleep
-        clock = [0.0]
-
-        async def _fast_sleep(dt: float):
-            clock[0] += dt
-            await orig_sleep(0)
-
-        loop = asyncio.new_event_loop()
-        orig_time = loop.time
-        loop.time = lambda: clock[0]
-        asyncio.sleep = _fast_sleep
-        try:
-            ib_brk.ib = _FakeIB("timeout")
-            ib_brk.cfg.bwb.entry_timeout_sec = 5
-            res_to = loop.run_until_complete(
-                ib_brk.place_bwb_spread(plan, 2.0, "SPXW test", quote=q_ib, min_credit_pts=0.80)
-            )
-            assert not res_to.filled and ib_brk.ib.cancelled == 1 and len(ib_brk.ib.placed_limits) == 2, (
-                res_to, ib_brk.ib.placed_limits
-            )
-
-            ib_brk.ib = _FakeIB("filled", quote_mode="delayed")
-            q_dly = loop.run_until_complete(ib_brk.quote_bwb_spread(plan))
-            assert q_dly.source == "ibkr_delayed" and abs(q_dly.live_mid_credit_pts - 1.50) < 1e-9, q_dly
-            assert ib_brk.ib.mdt == 1  # restored to live MDT=1
-
-            ib_brk.ib = _FakeIB("filled", quote_mode="none")
-            q_none = loop.run_until_complete(ib_brk.quote_bwb_spread(plan))
-            assert q_none.source == "model_fallback", q_none
-            res_abort = loop.run_until_complete(
-                ib_brk.place_bwb_spread(plan, 2.0, "SPXW test", quote=q_none, min_credit_pts=0.80)
-            )
-            assert not res_abort.filled and res_abort.status.startswith("Aborted: no IBKR option quotes"), res_abort
-            assert len(ib_brk.ib.placed_limits) == 0
-        finally:
-            asyncio.sleep = orig_sleep
-            loop.time = orig_time
-            loop.close()
-    finally:
-        if not had_ib_async:
-            sys.modules.pop("ib_async", None)
-
-    print(
-        f"bwb live premium audit & guards ok: model_err {au1['model_error_pct']:+.2%}, "
-        f"extra_slip {au1['extra_slip_pct']:+.2%}, true_edge {au1['true_edge_pct']:+.2%} "
-        f"(kelly cap -> {au1['recommended_max_collat_pct']:.1%}), floor skips {au2['skipped_low_credit']}, "
-        f"timeout cancels {au3['unfilled_cancelled']}"
-    )
-
-
-def test_live_data_and_error_propagation(tmp: Path) -> None:
-    """Verifies IBKR duration/MDT fallbacks, IBKR 1m index priority, CBOE 2-step BWB execution, and error propagation."""
-    from datetime import datetime, time as dtime
-    from types import ModuleType, SimpleNamespace
-
+    from trading_system.engine import TradingEngine
     from trading_system.live.borrow import BorrowTable
     from trading_system.live.broker import IBKRBroker
-    from trading_system.live.bwb_broker import IBKRBwbBroker
-    from trading_system.live.bwb_service import BwbBotService
-    from trading_system.live.bwb_strategy import BwbFillResult, BwbMarketSnapshot, BwbQuoteSnapshot, build_bwb_plan
+    from trading_system.live.live_strategy import size_bet
+    from trading_system.models import BarSnapshot, BorrowQuote, EngineConfig, PreEventContext
+    from trading_system.sizing import short_maintenance_per_share
 
-    had_ib_async = "ib_async" in sys.modules
-    if not had_ib_async:
-        fake_mod = ModuleType("ib_async")
-        fake_mod.Stock = lambda sym, exch, cur: SimpleNamespace(symbol=sym, exchange=exch, currency=cur, conId=1)
-        fake_mod.Index = lambda sym, exch, cur: SimpleNamespace(symbol=sym, exchange=exch, currency=cur, conId=2)
-        fake_mod.Option = lambda *a, **kw: SimpleNamespace(args=a, kwargs=kw, conId=int(a[2]))
-        fake_mod.ComboLeg = lambda **kw: SimpleNamespace(**kw)
-        fake_mod.Contract = lambda **kw: SimpleNamespace(**kw)
-        fake_mod.Order = lambda **kw: SimpleNamespace(orderId=99, **kw)
-        sys.modules["ib_async"] = fake_mod
+    # 1. Slot priority: 100%+ candidate beats D2 candidate for the single open slot even if D2 has higher raw score
+    eng_cfg = EngineConfig(max_positions=1, enable_d2=True, enforce_clean_data=True)
+    eng = TradingEngine(eng_cfg)
+    dt0 = pd.Timestamp("2026-06-01")
+    bq = BorrowQuote(ticker="ANY", shortable=True, available_shares=100_000, fee_rate_annual=1.0)
+    pre_common = dict(prev_close=4.0, prev_raw_close=4.0, prev_raw_vol=50_000.0, prev_dv50=5_000_000.0,
+                      sma200_prev=8.0, high252_prev=12.0, is_top500_prev=False, prior_lifetime_bars=260,
+                      split_in_window=False, corrupt_vendor_bar=False,
+                      pit_mcap_prev=float("nan"), pit_shares_prev=float("nan"), prev_surge=0.05)
+    # Candidate A (ticker_idx 0): D2 (+80% surge, closes +5% -> high giveback score ~0.94, d2=True)
+    pre_d2 = PreEventContext(ticker="D2SYM", ticker_idx=0, **pre_common)
+    bar_d2 = BarSnapshot(date=dt0, day_idx=0, ticker="D2SYM", ticker_idx=0, open=6.0, high=7.2, low=4.1, close=4.2,
+                         volume=3_000_000.0, raw_close=4.2, dollar_vol=12_600_000.0)
+    # Candidate B (ticker_idx 1): S5b (+120% surge, closes +75% -> lower raw score ~0.375, d2=False)
+    pre_100 = PreEventContext(ticker="GAPSYM", ticker_idx=1, **pre_common)
+    bar_100 = BarSnapshot(date=dt0, day_idx=0, ticker="GAPSYM", ticker_idx=1, open=5.5, high=8.8, low=5.2, close=7.0,
+                          volume=2_000_000.0, raw_close=7.0, dollar_vol=14_000_000.0)
+    eng.on_market_day(dt0, 0, True, True, 0.0, 0.0, {}, [(pre_d2, bar_d2, bq), (pre_100, bar_100, bq)])
+    assert list(eng.open_positions.keys()) == [1] and eng.open_positions[1].setups == "S5b"
 
-    orig_sleep = asyncio.sleep
-    clock = [0.0]
+    # 2. IBKRBroker.place_short_bracket: 3 legs for 100%+ (target > 0) vs 2 legs stop-only for D2 (target <= 0)
+    cfg_ib = LiveConfig(mode="paper", data_dir=str(tmp), secrets_path=str(tmp / "s.json"))
+    cfg_ib.validate()
+    ib_brk = IBKRBroker(cfg_ib, readonly=False, borrow=BorrowTable(tmp / "usa.txt"))
+    ib_brk.account_id = "DU999999"
 
-    async def _fast_sleep(dt: float):
-        clock[0] += dt
-        await orig_sleep(0)
+    class _FakeStockIB:
+        def __init__(self):
+            self._req = 500
+            self.placed: list = []
+            self.client = SimpleNamespace(getReqId=self._next_id)
 
-    async def _cases() -> None:
-        loop = asyncio.get_running_loop()
-        orig_time = loop.time
-        loop.time = lambda: clock[0]
-        try:
-            cfg = LiveConfig(mode="paper", data_dir=str(tmp), secrets_path=str(tmp / "s.json"))
-            cfg.bwb.entry_timeout_sec = 5
-            cfg.validate()
+        def _next_id(self) -> int:
+            self._req += 1
+            return self._req
 
-            # 1. IBKRBroker.daily_bars uses '2 Y' for days=280 (never '14 M') and '1 Y' for days=120; borrow_check falls back MDT 1->3
-            brk = IBKRBroker(cfg, readonly=False, borrow=BorrowTable(tmp / "borrow.csv"))
-            seen_durations: list[str] = []
+        def isConnected(self) -> bool:
+            return True
 
-            class _StockIB:
-                def __init__(self):
-                    self.mdt = 1
+        async def qualifyContractsAsync(self, *contracts):
+            for c in contracts:
+                c.conId = 42
+            return list(contracts)
 
-                def isConnected(self) -> bool:
-                    return True
+        def placeOrder(self, contract, order):
+            if not getattr(order, "orderId", 0):
+                order.orderId = self._next_id()
+            self.placed.append(order)
+            return SimpleNamespace(contract=contract, order=order, orderStatus=SimpleNamespace(status="Submitted"))
 
-                def reqMarketDataType(self, mdt: int) -> None:
-                    self.mdt = int(mdt)
+    fake_ib = _FakeStockIB()
+    ib_brk.ib = fake_ib
+    asyncio.run(ib_brk.place_short_bracket("GAPSYM", 200, 1400.0, 6.79, 8.70, 4.52, "S5b", 100_000.0))
+    assert len(fake_ib.placed) == 3
+    p3, s3, t3 = fake_ib.placed
+    assert (p3.orderType, s3.orderType, t3.orderType) == ("MOC", "STP", "LMT")
+    assert (p3.transmit, s3.transmit, t3.transmit) == (False, False, True) and s3.ocaGroup == t3.ocaGroup
 
-                async def qualifyContractsAsync(self, contract):
-                    return [contract]
+    fake_ib2 = _FakeStockIB()
+    ib_brk.ib = fake_ib2
+    asyncio.run(ib_brk.place_short_bracket("D2SYM", 300, 1260.0, 4.07, 5.01, -1.0, "D2", 100_000.0))
+    assert len(fake_ib2.placed) == 2
+    p2, s2 = fake_ib2.placed
+    assert (p2.orderType, s2.orderType) == ("MOC", "STP")
+    assert p2.transmit is False and s2.transmit is True and s2.parentId == p2.orderId
 
-                async def reqHistoricalDataAsync(self, _contract, **kw):
-                    seen_durations.append(kw["durationStr"])
-                    return [SimpleNamespace(date="2026-10-29", open=10.0, high=11.0, low=9.5, close=10.0, volume=500_000),
-                            SimpleNamespace(date="2026-10-30", open=10.2, high=11.2, low=9.8, close=10.1, volume=600_000)]
+    # 3. End-to-end 1/6 per-bet Kelly demo parity (Combined 100%+ + D2) against TradingEngine
+    model = PerBetModel(PACKAGED_MODEL)
+    cfg_k = LiveConfig(mode="demo", data_dir=str(tmp), secrets_path=str(tmp / "sk.json"),
+                       demo_start="2026-06-01", demo_seconds_per_day=0, enable_d2=True, initial_capital=1e8)
+    cfg_k.sizing.mode = "perbet"
+    cfg_k.sizing.kelly_mult = 1.0 / 6.0
+    cfg_k.sizing.model_path = str(PACKAGED_MODEL)
+    cfg_k.validate()
 
-                def reqMktData(self, _contract, *_a):
-                    if self.mdt == 1:
-                        brk._on_ib_error(7, 354, "Requested market data is not subscribed")
-                        return SimpleNamespace(shortableShares=float("nan"), close=float("nan"))
-                    return SimpleNamespace(shortableShares=250_000.0, close=float("nan"), delayedClose=10.0)
+    sim_k = SimBroker(cfg_k)
+    svc_k = BotService(cfg_k, sim_k, Journal(tmp / "kelly6.db"), Notifier(cfg_k, {}), model=model)
+    asyncio.run(svc_k.run_demo(seconds_per_day=0, loop=False))
+    assert svc_k.problem == "", svc_k.problem
 
-                def cancelMktData(self, _contract) -> None:
-                    pass
+    class _PerBetRefEngine(TradingEngine):
+        def position_notional(self, sig, day_idx: int, cur_eq: float) -> float:
+            maint = sum(short_maintenance_per_share(p.raw_mark_price) * p.notional_0 / p.entry_fill_price
+                        for p in self.open_positions.values())
+            acct = AccountInfo("REF", cur_eq, self.cash, maint, cur_eq - maint)
+            entry_fill = sig.ref_close * (1.0 - self.cfg.slip_per_side)
+            return size_bet(cfg_k, sig, entry_fill, acct, None, self.realized_ytd, model).notional
 
-            brk.ib = _StockIB()
-            bars_280 = await brk.daily_bars("AAPL", days=280)
-            await brk.daily_bars("AAPL", days=120)
-            await brk.daily_bars("AAPL", days=20)
-            assert seen_durations == ["2 Y", "1 Y", "45 D"], seen_durations
-            bc = await brk.borrow_check("AAPL", bars_280)
-            assert bc["shortable"] is True and bc["available"] == 250_000.0 and bc["data_mode"] == "delayed" and bc["error"] == "", bc
-            assert brk.ib.mdt == 1
-
-            # 2. IBKRBwbBroker._index_bars intraday priority: streaming tick -> IBKR 1m bar (without touching Yahoo)
-            bwb_brk = IBKRBwbBroker(cfg, readonly=False)
-            bwb_brk.account_id = "DU123456"
-            bwb_brk.now = lambda: datetime.combine(date(2026, 10, 30), dtime(10, 30), tzinfo=mc.NY)
-
-            class _IdxIB:
-                def isConnected(self) -> bool:
-                    return True
-
-                async def qualifyContractsAsync(self, *_c):
-                    return None
-
-                def reqMktData(self, _idx, *_a):
-                    bwb_brk._on_ib_error(11, 354, "Not subscribed")
-                    return SimpleNamespace(last=float("nan"), bid=float("nan"), ask=float("nan"))
-
-                def cancelMktData(self, _idx) -> None:
-                    pass
-
-                async def reqHistoricalDataAsync(self, _idx, **kw):
-                    if kw["barSizeSetting"] == "1 day":
-                        return [SimpleNamespace(date="2026-10-29", open=5790.0, close=5800.0),
-                                SimpleNamespace(date="2026-10-30", open=5810.0, close=5812.0)]
-                    return [SimpleNamespace(date="2026-10-30 10:29:00", open=5824.0, close=5825.5)]
-
-            bwb_brk.ib = _IdxIB()
-            prev_c, cur_o, cur_m = await bwb_brk._index_bars("SPX")
-            assert prev_c == 5800.0 and cur_o == 5825.5 and cur_m == 5825.5
-            assert bwb_brk.last_data_source["SPX"] == "ibkr_1m"
-
-            # 3. IBKRBwbBroker CBOE routing, exact 2-step limit pricing, delayed OPRA fallback, and model_fallback abort
-            snap_opt = BwbMarketSnapshot(
-                day="2026-10-30", spot_open=5800.0, spot_close=None, spot_mark=5800.0,
-                iv1d=0.115, vix_open=15.0, vix_prev_close=15.5, vix1d_prev_close=11.0,
-                iv1d_morning_pct=11.5, rf_annual=0.045, rf_daily=0.045 / 252.0,
-                f1_pass=True, f1_reason="F1 pass",
-            )
-            plan_opt = build_bwb_plan(snap_opt, cfg.bwb, equity=100_000.0)
-
-            class _OptIB:
-                def __init__(self, quote_mode: str = "live", fill_mode: str = "timeout"):
-                    self.quote_mode = quote_mode
-                    self.fill_mode = fill_mode
-                    self.mdt = 1
-                    self.cancelled = 0
-                    self.placed_bags: list = []
-                    self.placed_limits: list[float] = []
-                    self._seq = 0
-
-                def isConnected(self) -> bool:
-                    return True
-
-                def reqMarketDataType(self, mdt: int) -> None:
-                    self.mdt = int(mdt)
-
-                async def qualifyContractsAsync(self, *contracts):
-                    for c in contracts:
-                        assert c.args[4] == "CBOE", c.args
-                        c.conId = int(c.args[2])
-
-                def reqMktData(self, _c, *_a):
-                    b, a = [(9.90, 10.10), (6.45, 6.55), (1.45, 1.55)][self._seq % 3]
-                    self._seq += 1
-                    if self.quote_mode == "none":
-                        return SimpleNamespace(bid=float("nan"), ask=float("nan"), delayedBid=float("nan"), delayedAsk=float("nan"))
-                    if self.quote_mode == "delayed":
-                        return SimpleNamespace(bid=float("nan"), ask=float("nan")) if self.mdt == 1 else SimpleNamespace(
-                            bid=float("nan"), ask=float("nan"), delayedBid=b, delayedAsk=a
-                        )
-                    return SimpleNamespace(bid=b, ask=a)
-
-                def cancelMktData(self, _c) -> None:
-                    pass
-
-                def placeOrder(self, bag, order):
-                    self.placed_bags.append(bag)
-                    self.placed_limits.append(float(order.lmtPrice))
-                    return SimpleNamespace(
-                        isDone=lambda: self.cancelled > 0,
-                        orderStatus=SimpleNamespace(filled=0.0, avgFillPrice=0.0, status="PreSubmitted", whyHeld=""),
-                        fills=[],
-                    )
-
-                def cancelOrder(self, _order):
-                    self.cancelled += 1
-
-            bwb_brk.ib = _OptIB("live", "timeout")
-            q_live = await bwb_brk.quote_bwb_spread(plan_opt)
-            assert q_live.source == "ibkr_nbbo" and abs(q_live.live_mid_credit_pts - 1.50) < 1e-9
-            res_2step = await bwb_brk.place_bwb_spread(plan_opt, 2.0, "SPXW test", quote=q_live, min_credit_pts=0.80)
-            assert not res_2step.filled and bwb_brk.ib.cancelled == 1
-            assert len(bwb_brk.ib.placed_limits) == 2  # strictly 2 limit steps (lmt_1, lmt_2), never 3
-            assert bwb_brk.ib.placed_bags[0].exchange == "CBOE"
-            assert all(leg.exchange == "CBOE" for leg in bwb_brk.ib.placed_bags[0].comboLegs)
-
-            bwb_brk.ib = _OptIB("delayed")
-            q_dly = await bwb_brk.quote_bwb_spread(plan_opt)
-            assert q_dly.source == "ibkr_delayed" and bwb_brk.ib.mdt == 1
-
-            bwb_brk.ib = _OptIB("none")
-            q_none = await bwb_brk.quote_bwb_spread(plan_opt)
-            assert q_none.source == "model_fallback"
-            res_ab = await bwb_brk.place_bwb_spread(plan_opt, 2.0, "SPXW test", quote=q_none, min_credit_pts=0.80)
-            assert not res_ab.filled and res_ab.status.startswith("Aborted: no IBKR option quotes")
-            assert len(bwb_brk.ib.placed_limits) == 0
-
-            # 4. BwbBotService propagates unfilled combo errors to status()['problem'], signals('error'), events('error'), and Notifier
-            alerts: list[tuple[str, str, str]] = []
-
-            class _StubNotifier(Notifier):
-                async def send(self, title: str, body: str, priority: str = "default") -> None:
-                    alerts.append((title, body, priority))
-
-            class _UnfilledBwbBroker:
-                account_id = "DU999999"
-                last_quote_warning = ""
-
-                def is_connected(self) -> bool:
-                    return True
-
-                def today(self) -> date:
-                    return date(2026, 10, 30)
-
-                def now(self) -> datetime:
-                    return datetime.combine(date(2026, 10, 30), dtime(10, 30), tzinfo=mc.NY)
-
-                async def account(self) -> AccountInfo:
-                    return AccountInfo("DU999999", 100_000.0, 100_000.0, 0.0, 100_000.0)
-
-                async def positions(self):
-                    return []
-
-                async def open_orders(self):
-                    return []
-
-                async def fills_today(self):
-                    return []
-
-                async def market_snapshot(self) -> BwbMarketSnapshot:
-                    return BwbMarketSnapshot(
-                        day="2026-10-30", spot_open=5800.0, spot_close=None, spot_mark=5800.0,
-                        iv1d=0.115, vix_open=15.0, vix_prev_close=15.5, vix1d_prev_close=11.0,
-                        iv1d_morning_pct=11.5, rf_annual=0.045, rf_daily=0.045 / 252.0,
-                        f1_pass=True, f1_reason="F1 pass [src:ibkr_live]",
-                    )
-
-                async def quote_bwb_spread(self, pl) -> BwbQuoteSnapshot:
-                    return BwbQuoteSnapshot(
-                        k_hi=pl.k_hi, k_mid=pl.k_mid, k_lo=pl.k_lo, w_risk_pts=pl.w_risk_pts,
-                        bid_hi=9.9, ask_hi=10.1, bid_mid=6.45, ask_mid=6.55, bid_lo=1.45, ask_lo=1.55,
-                        live_mid_credit_pts=1.50, natural_credit_pts=1.20, est_slip_pts=0.14,
-                        est_net_credit_pts=1.30, source="ibkr_nbbo",
-                    )
-
-                async def place_bwb_spread(self, pl, contracts, trade_key, quote=None, min_credit_pts=None) -> BwbFillResult:
-                    return BwbFillResult(
-                        filled=False, contracts=0.0, gross_credit_pts=0.0, commission_dollars=0.0,
-                        net_credit_pts=0.0, limit_credit_pts=1.35, order_id=42,
-                        status="Unfilled (PreSubmitted->Cancelled) | lmt=1.35pt | IBKR: [201] Margin check",
-                    )
-
-            j_err = Journal(tmp / "bwb-err.db")
-            bwb_svc = BwbBotService(cfg, _UnfilledBwbBroker(), j_err, _StubNotifier(cfg, {}))
-            await bwb_svc.decision_cycle(allow_entries=True)
-            st_bwb = await bwb_svc.status()
-            assert "BWB unfilled" in st_bwb["problem"] and "[201]" in st_bwb["problem"], st_bwb["problem"]
-            sigs = j_err.signals("2026-10-30")
-            assert len(sigs) == 1 and sigs[0]["action"] == "error", sigs
-            errs = [e for e in j_err.events(20) if e["level"] == "error"]
-            assert errs and "NOT FILLED" in errs[0]["message"], errs
-            assert alerts and alerts[-1][2] == "high", alerts
-
-            # 5. BotService propagates 0-bars data outage cleanly
-            alerts.clear()
-
-            class _NoBarsBroker:
-                account_id = "DU999999"
-
-                def is_connected(self) -> bool:
-                    return True
-
-                def today(self) -> date:
-                    return date(2026, 10, 30)
-
-                def now(self) -> datetime:
-                    return datetime.combine(date(2026, 10, 30), dtime(15, 45), tzinfo=mc.NY)
-
-                async def account(self) -> AccountInfo:
-                    return AccountInfo("DU999999", 100_000.0, 100_000.0, 0.0, 100_000.0)
-
-                async def positions(self):
-                    return []
-
-                async def open_orders(self):
-                    return []
-
-                async def fills_today(self):
-                    return []
-
-                async def movers(self):
-                    return ["AAA", "BBB"]
-
-                async def daily_bars(self, sym: str, days: int = 280):
-                    raise RuntimeError(f"{sym} daily_bars empty: [162] Historical Market Data Service error")
-
-            j_gs = Journal(tmp / "gs-err.db")
-            gs_svc = BotService(cfg, _NoBarsBroker(), j_gs, _StubNotifier(cfg, {}))
-            await gs_svc.decision_cycle(allow_entries=True)
-            assert "Scan failed: 0/2 movers returned 2026-10-30 bar" in gs_svc.problem, gs_svc.problem
-            assert alerts and alerts[-1][2] == "high" and "Gap Short scan failed" in alerts[-1][0], alerts
-        finally:
-            loop.time = orig_time
-
-    asyncio.sleep = _fast_sleep
-    try:
-        asyncio.run(_cases())
-    finally:
-        asyncio.sleep = orig_sleep
-        if not had_ib_async:
-            sys.modules.pop("ib_async", None)
-    print("live data fallbacks & error propagation ok")
+    ref_eng = _PerBetRefEngine(sim_k.engine_cfg)
+    sim_k.adp.run_replay(sim_k.engine_cfg, start_date=cfg_k.demo_start, engine=ref_eng)
+    live_res = sim_k.mock.summarize_performance()
+    ref_res = ref_eng.summarize_performance()
+    la = live_res["trades_df"].sort_values(["entry_day_idx", "ticker_idx"]).reset_index(drop=True)
+    lb = ref_res["trades_df"].sort_values(["entry_day_idx", "ticker_idx"]).reset_index(drop=True)
+    assert len(la) == len(lb) > 100
+    assert (la[["ticker_idx", "entry_day_idx", "exit_day_idx", "exit_reason"]].values
+            == lb[["ticker_idx", "entry_day_idx", "exit_day_idx", "exit_reason"]].values).all()
+    rel_eq_diff = float(np.max(np.abs(live_res["equity_series"].to_numpy() - ref_res["equity_series"].to_numpy()))
+                        / cfg_k.initial_capital)
+    assert rel_eq_diff < 1e-6, rel_eq_diff
+    print(f"d2 priority, 2-leg brackets & 1/6 per-bet Kelly demo parity ok: {len(la)} trades, "
+          f"rel equity diff {rel_eq_diff:.2e}")
 
 
 def main() -> None:
     test_calendar()
     test_auth_helpers()
     test_journal_partial_fills()
+    test_split_ratio()
+    test_protection_status()
+    test_journal_split()
+    test_journal_migration()
+    with tempfile.TemporaryDirectory() as d:
+        test_protective_orders(Path(d))
     test_edge_stats_synthetic()
     test_perbet_sizing()
     with tempfile.TemporaryDirectory() as d:
         test_house_sizing(Path(d))
     with tempfile.TemporaryDirectory() as d:
-        test_live_data_and_error_propagation(Path(d))
+        test_legacy_100pct_only_parity(Path(d))
+    with tempfile.TemporaryDirectory() as d:
+        test_d2_priority_brackets_and_perbet_demo(Path(d))
     with tempfile.TemporaryDirectory() as d:
         tmp = Path(d)
         cfg, sim, journal, service = build_demo_service(tmp)
         test_demo_matches_backtest(cfg, sim, service)
         test_report_in_demo(service)
         test_api(cfg, service, journal)
-        test_bwb_demo_and_dual_strategy_api(tmp, service, journal)
-    with tempfile.TemporaryDirectory() as d:
-        test_bwb_live_premium_audit_and_guards(Path(d))
     with tempfile.TemporaryDirectory() as d:
         test_shadow_book_matches_backtest(Path(d))
     with tempfile.TemporaryDirectory() as d:

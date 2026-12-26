@@ -164,9 +164,8 @@ class TradingEngine:
                     self.signals_log.append(sig)
 
             if cands:
-                # Sort descending by score, preserving ticker_idx order on ties (stable sort)
-                cands.sort(key=lambda x: x.ticker_idx)
-                cands.sort(key=lambda x: -x.score if math.isfinite(x.score) else 1e9)
+                # 100%+ setups get slot priority; D2 fills remaining idle slots, ranked by score (tie-break ticker_idx)
+                cands.sort(key=lambda x: (1 if x.d2 else 0, -x.score if math.isfinite(x.score) else 1e9, x.ticker_idx))
                 for sig in cands:
                     if len(self.open_positions) >= self.cfg.max_positions:
                         break
@@ -176,7 +175,9 @@ class TradingEngine:
                     if day_idx - self.last_exit_day.get(j, -10**9) < self.cfg.cooldown_days:
                         continue
 
-                    entry_fill, stop_px, tgt_px = compute_entry_and_brackets(sig.ref_close, sig.ref_high, self.cfg)
+                    entry_fill, stop_px, tgt_px = compute_entry_and_brackets(
+                        sig.ref_close, sig.ref_high, self.cfg, is_d2=sig.d2
+                    )
                     notional = self.position_notional(sig, day_idx, cur_eq)
                     locate_fee = notional * self.cfg.locate_fee_pct
                     self.cash -= locate_fee

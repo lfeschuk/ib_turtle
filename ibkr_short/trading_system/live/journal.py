@@ -38,18 +38,31 @@ CREATE TABLE IF NOT EXISTS twin (
 CREATE TABLE IF NOT EXISTS edge_daily (
     day TEXT PRIMARY KEY, actual REAL, theory REAL NOT NULL, expected REAL NOT NULL, var REAL NOT NULL,
     missed REAL NOT NULL, n_open INTEGER, n_closed INTEGER);
-CREATE TABLE IF NOT EXISTS bwb_quotes (
-    day TEXT PRIMARY KEY, symbol TEXT NOT NULL, trade_key TEXT NOT NULL, delta_mid REAL NOT NULL,
-    w_risk_pts REAL NOT NULL, contracts REAL NOT NULL, model_mid_pts REAL NOT NULL, model_net_pts REAL NOT NULL,
-    live_mid_pts REAL, est_net_pts REAL, actual_gross_pts REAL, actual_net_pts REAL, commission_usd REAL DEFAULT 0,
-    quote_source TEXT, action TEXT NOT NULL, note TEXT,
-    close_spot REAL, payoff_pts REAL, settle_fee_pts REAL, actual_ret_on_risk REAL, model_ret_on_risk REAL,
-    zone TEXT, breached_be INTEGER);
 """
 
 # Columns added after the first release; older databases get them on startup.
 _MIGRATIONS = (("trades", "exit_shares", "REAL DEFAULT 0"), ("fills", "commission", "REAL DEFAULT 0"),
-               ("fills", "trade_id", "INTEGER"))
+               ("fills", "trade_id", "INTEGER"), ("trades", "tier", "TEXT"), ("trades", "bet_frac", "REAL"),
+               ("trades", "kelly_mult", "REAL"), ("signals", "tier", "TEXT"),
+               # Borrow fee of a short, booked as the backtest engine charges it (see BotService._accrue_borrow):
+               # dollars booked so far, the annual rate fixed at entry, the last day booked, and the short's market
+               # value at the last close (what the next night is charged on). `pnl` stays gross of the fee.
+               ("trades", "borrow_fee", "REAL DEFAULT 0"), ("trades", "borrow_rate", "REAL"),
+               ("trades", "borrow_day", "TEXT"), ("trades", "borrow_base", "REAL"),
+               # A split while the short was open (see Journal.apply_split): the price ratio applied to the row
+               # (15 = 1-for-15 reverse split; NULL = never split) and the P&L dollars booked for the fractional
+               # share the broker settled in cash (already inside `pnl`).
+               ("trades", "split_ratio", "REAL"), ("trades", "split_cash", "REAL DEFAULT 0"))
+
+# Strategy tiers of the combined bot: the 100%+ gap short (S3a / S5b / I3b) and the D2 short.
+TIER_GAP = "GAP"
+TIER_D2 = "D2"
+TIERS = (TIER_GAP, TIER_D2)
+
+
+def tier_of(setups: str | None) -> str:
+    """Tier from a setups string such as "S5b" or "D2"."""
+    return TIER_D2 if "D2" in (setups or "").split("+") else TIER_GAP
 
 # Twin columns the service may update (column names come only from this list, never from input).
 _TWIN_UPDATABLE = frozenset((
@@ -73,6 +86,9 @@ class Journal:
                 cols = {r["name"] for r in self._db.execute(f"PRAGMA table_info({table})")}
                 if column not in cols:
                     self._db.execute(f"ALTER TABLE {table} ADD COLUMN {column} {decl}")
+            for table in ("trades", "signals"):  # constants; tag rows written before the tier column existed
+                self._db.execute(f"UPDATE {table} SET tier = CASE WHEN ('+' || COALESCE(setups, '') || '+') "
+                                 f"LIKE '%+D2+%' THEN ? ELSE ? END WHERE tier IS NULL", (TIER_D2, TIER_GAP))
         path.chmod(0o600)
 
     def _q(self, sql: str, params: tuple = ()) -> list[sqlite3.Row]:
@@ -85,7 +101,7 @@ class Journal:
 
     def reset(self) -> None:
         with self._lock:
-            for table in ("events", "trades", "fills", "equity", "signals", "twin", "edge_daily", "bwb_quotes"):
+            for table in ("events", "trades", "fills", "equity", "signals", "twin", "edge_daily"):
                 self._db.execute(f"DELETE FROM {table}")  # table names are constants, not user input
 
     # events
@@ -108,16 +124,20 @@ class Journal:
             vwap = (r["entry_price"] * r["shares"] + price * shares) / total if total > 0 else price
             self._q("UPDATE trades SET shares = ?, entry_price = ? WHERE id = ?", (total, vwap, r["id"]))
             return int(r["id"]), float(total), False
+        setups = plan.get("setups", "")
+        tier = plan.get("tier") if plan.get("tier") in TIERS else tier_of(setups)
         trade_id = self._insert(
             "INSERT INTO trades (symbol, entry_date, entry_price, shares, notional, stop, target, score, setups, status, "
-            "exit_shares) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', 0)",
+            "exit_shares, tier, bet_frac, kelly_mult, borrow_fee, borrow_rate, borrow_day) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', 0, ?, ?, ?, 0, ?, ?)",
             (symbol, day, price, shares, plan.get("notional", price * shares), plan.get("stop"), plan.get("target"),
-             plan.get("score"), plan.get("setups", "")))
+             plan.get("score"), setups, tier, plan.get("bet_frac"), plan.get("kelly_mult"), plan.get("borrow_rate"),
+             day))
         return trade_id, float(shares), True
 
     def record_exit_fill(self, symbol: str, day: str, price: float, shares: float, reason: str) -> dict | None:
         """Add a buy-to-cover execution to the open trade; the trade closes when every share is bought back."""
-        rows = self._q("SELECT id, entry_price, shares, exit_shares, exit_price, pnl, exit_reason FROM trades "
+        rows = self._q("SELECT id, entry_price, shares, exit_shares, exit_price, pnl, exit_reason, tier FROM trades "
                        "WHERE symbol = ? AND status = 'open' ORDER BY id LIMIT 1", (symbol,))
         if not rows:
             return None
@@ -135,7 +155,64 @@ class Journal:
                 "WHERE id = ?", (new_done, exit_price, pnl, first_reason, "closed" if closed else "open",
                                  day if closed else None, r["id"]))
         return {"id": int(r["id"]), "symbol": symbol, "pnl": pnl, "reason": first_reason, "closed": closed,
-                "covered": new_done, "shares": r["shares"]}
+                "covered": new_done, "shares": r["shares"], "tier": r["tier"] or TIER_GAP}
+
+    def add_borrow_fee(self, trade_id: int, fee: float, day: str) -> None:
+        """Book `fee` dollars of borrow on a trade and remember `day` as the last day booked."""
+        self._q("UPDATE trades SET borrow_fee = COALESCE(borrow_fee, 0) + ?, borrow_day = ? WHERE id = ?",
+                (fee, day, trade_id))
+
+    def set_borrow_base(self, trade_id: int, base: float) -> None:
+        """Market value ($) of the short at the last close: what the next night's borrow fee is charged on."""
+        self._q("UPDATE trades SET borrow_base = ? WHERE id = ?", (base, trade_id))
+
+    def set_brackets(self, trade_id: int, stop: float, target: float) -> None:
+        """Update an open trade's recorded stop and target prices after re-pegging to the actual fill price."""
+        self._q("UPDATE trades SET stop = ?, target = ? WHERE id = ? AND status = 'open'",
+                (stop, target, trade_id))
+
+    def apply_split(self, trade_id: int, ratio: float, broker_shares: float, cash_pnl: float = 0.0) -> dict | None:
+        """Rewrite an OPEN trade to post-split terms. `ratio` = new price / old price (15 for a 1-for-15 reverse
+        split, 0.5 for a 2-for-1 split); `broker_shares` = the shares the broker now shows short; `cash_pnl` = P&L
+        dollars on the fractional share the broker settled in cash (there is no execution for it), added to `pnl`.
+
+        Entry, stop, target and the average cover price so far are multiplied by the ratio; the shares already
+        bought back are divided by it (so the P&L booked on them is unchanged); the open shares become the broker's
+        count; the borrow base (dollars) shrinks by the fraction that was cashed out. The backtest twin of the trade
+        moves to the same terms. One transaction. Returns {"old": row, "new": row}, or None if the trade is not open.
+        """
+        ratio, broker_shares = float(ratio or 0.0), abs(float(broker_shares or 0.0))
+        with self._lock:
+            row = self._db.execute("SELECT * FROM trades WHERE id = ? AND status = 'open'", (trade_id,)).fetchone()
+            if row is None or ratio <= 0 or broker_shares <= 0:
+                return None
+            old = dict(row)
+            done_old = old["exit_shares"] or 0.0
+            open_old = old["shares"] - done_old
+            kept = broker_shares * ratio / open_old if open_old > 0 else 1.0     # part of the open short still there
+            mul = lambda v: v * ratio if v is not None else None
+            target = old["target"] * ratio if old["target"] is not None and old["target"] > 0 else old["target"]
+            pnl = (old["pnl"] or 0.0) + cash_pnl if (old["pnl"] is not None or cash_pnl) else None
+            self._db.execute("BEGIN")
+            try:
+                self._db.execute(
+                    "UPDATE trades SET shares = ?, exit_shares = ?, entry_price = ?, stop = ?, target = ?, "
+                    "exit_price = ?, pnl = ?, borrow_base = ?, split_ratio = ?, split_cash = ? WHERE id = ?",
+                    (broker_shares + done_old / ratio, done_old / ratio, mul(old["entry_price"]), mul(old["stop"]),
+                     target, mul(old["exit_price"]), pnl,
+                     old["borrow_base"] * kept if old["borrow_base"] is not None else None,
+                     (old["split_ratio"] or 1.0) * ratio, (old["split_cash"] or 0.0) + cash_pnl, trade_id))
+                self._db.execute(
+                    "UPDATE twin SET shares = shares / ?, plan_price = plan_price * ?, m_close = m_close * ?, "
+                    "m_entry = m_entry * ?, m_stop = m_stop * ?, m_mark = m_mark * ?, a_mark = a_mark * ?, "
+                    "m_target = CASE WHEN m_target > 0 THEN m_target * ? ELSE m_target END "
+                    "WHERE trade_id = ? AND status IN ('waiting', 'open')", (ratio,) * 8 + (trade_id,))
+                self._db.execute("COMMIT")
+            except Exception:
+                self._db.execute("ROLLBACK")
+                raise
+            new = dict(self._db.execute("SELECT * FROM trades WHERE id = ?", (trade_id,)).fetchone())
+        return {"old": old, "new": new}
 
     def open_trades(self) -> list[dict]:
         return [dict(r) for r in self._q("SELECT * FROM trades WHERE status = 'open' ORDER BY id")]
@@ -150,10 +227,54 @@ class Journal:
         rows = self._q("SELECT MAX(exit_date) AS d FROM trades WHERE symbol = ? AND status = 'closed'", (symbol,))
         return rows[0]["d"] if rows else None
 
+    def trades_since(self, day: str) -> list[dict]:
+        rows = self._q("SELECT * FROM trades WHERE entry_date >= ? ORDER BY entry_date, id", (day,))
+        return [dict(r) for r in rows]
+
+    def tier_summary(self, since: str = "0000-01-01") -> list[dict]:
+        """Per tier since a day: close orders sent, filled, not filled, and the results of the filled shorts."""
+        out = {t: {"tier": t, "signals": 0, "placed": 0, "would_place": 0, "skipped": 0, "not_filled": 0,
+                   "filled": 0, "open": 0, "closed": 0, "wins": 0, "pnl": 0.0, "avg_bet_frac": None}
+               for t in TIERS}
+        for r in self._q("SELECT tier, action, COUNT(*) AS n FROM signals WHERE day >= ? GROUP BY tier, action",
+                         (since,)):
+            row = out.get(r["tier"] or TIER_GAP)
+            if row is None:
+                continue
+            row["signals"] += r["n"]
+            key = {"placed": "placed", "would place": "would_place", "skipped": "skipped"}.get(r["action"])
+            if key:
+                row[key] += r["n"]
+        for r in self._q("SELECT setups FROM twin WHERE day >= ? AND kind = 'missed' AND note = 'entry not filled'",
+                         (since,)):
+            out[tier_of(r["setups"])]["not_filled"] += 1
+        for r in self._q("SELECT tier, COUNT(*) AS n, SUM(status = 'open') AS n_open, SUM(status = 'closed') AS n_closed, "
+                         "SUM(status = 'closed' AND pnl > 0) AS wins, COALESCE(SUM(CASE WHEN status = 'closed' "
+                         "THEN pnl END), 0) AS pnl, AVG(bet_frac) AS f FROM trades WHERE entry_date >= ? GROUP BY tier",
+                         (since,)):
+            row = out.get(r["tier"] or TIER_GAP)
+            if row is None:
+                continue
+            row.update(filled=int(r["n"]), open=int(r["n_open"] or 0), closed=int(r["n_closed"] or 0),
+                       wins=int(r["wins"] or 0), pnl=float(r["pnl"]), avg_bet_frac=r["f"])
+        return [out[t] for t in TIERS]
+
     def realized_pnl_since(self, day: str) -> float:
+        """Closed-trade P&L before borrow fees (the `pnl` column). The ledger uses `realized_net_since`."""
         rows = self._q("SELECT COALESCE(SUM(pnl), 0) AS p FROM trades WHERE status = 'closed' AND exit_date >= ?",
                        (day,))
         return float(rows[0]["p"])
+
+    def realized_net_since(self, day: str) -> float:
+        """Closed-trade P&L less the borrow fees booked on those trades (0 for trades closed before fees were kept)."""
+        rows = self._q("SELECT COALESCE(SUM(COALESCE(pnl, 0) - COALESCE(borrow_fee, 0)), 0) AS p FROM trades "
+                       "WHERE status = 'closed' AND exit_date >= ?", (day,))
+        return float(rows[0]["p"])
+
+    def open_borrow_fees(self) -> float:
+        """Borrow fees booked so far on the shorts that are still open."""
+        rows = self._q("SELECT COALESCE(SUM(borrow_fee), 0) AS f FROM trades WHERE status = 'open'")
+        return float(rows[0]["f"])
 
     # fills (each broker execution is processed once)
     def fill_seen(self, exec_id: str) -> bool:
@@ -231,77 +352,6 @@ class Journal:
         rows = self._q("SELECT * FROM (SELECT * FROM edge_daily ORDER BY day DESC LIMIT ?) ORDER BY day", (int(limit),))
         return [dict(r) for r in rows]
 
-    # 0DTE BWB 10:30 AM live quote vs model vs actual fill audit
-    def bwb_quote_upsert(
-        self,
-        day: str,
-        symbol: str,
-        trade_key: str,
-        delta_mid: float,
-        w_risk_pts: float,
-        contracts: float,
-        model_mid_pts: float,
-        model_net_pts: float,
-        live_mid_pts: float | None,
-        est_net_pts: float | None,
-        actual_gross_pts: float | None,
-        actual_net_pts: float | None,
-        commission_usd: float,
-        quote_source: str,
-        action: str,
-        note: str = "",
-    ) -> None:
-        self._q(
-            "INSERT INTO bwb_quotes (day, symbol, trade_key, delta_mid, w_risk_pts, contracts, model_mid_pts, "
-            "model_net_pts, live_mid_pts, est_net_pts, actual_gross_pts, actual_net_pts, commission_usd, quote_source, "
-            "action, note) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
-            "ON CONFLICT(day) DO UPDATE SET symbol = excluded.symbol, trade_key = excluded.trade_key, "
-            "delta_mid = excluded.delta_mid, w_risk_pts = excluded.w_risk_pts, contracts = excluded.contracts, "
-            "model_mid_pts = excluded.model_mid_pts, model_net_pts = excluded.model_net_pts, "
-            "live_mid_pts = excluded.live_mid_pts, est_net_pts = excluded.est_net_pts, "
-            "actual_gross_pts = excluded.actual_gross_pts, actual_net_pts = excluded.actual_net_pts, "
-            "commission_usd = excluded.commission_usd, quote_source = excluded.quote_source, "
-            "action = excluded.action, note = excluded.note",
-            (
-                day, symbol, trade_key, delta_mid, w_risk_pts, contracts, model_mid_pts, model_net_pts,
-                live_mid_pts, est_net_pts, actual_gross_pts, actual_net_pts, commission_usd, quote_source, action, note,
-            ),
-        )
-
-    def bwb_quote_settle(
-        self,
-        day: str,
-        close_spot: float,
-        payoff_pts: float,
-        settle_fee_pts: float,
-        actual_ret_on_risk: float,
-        model_ret_on_risk: float,
-        zone: str,
-        breached_be: int,
-        actual_net_pts: float | None = None,
-        commission_usd: float | None = None,
-    ) -> None:
-        if actual_net_pts is not None and commission_usd is not None:
-            self._q(
-                "UPDATE bwb_quotes SET close_spot = ?, payoff_pts = ?, settle_fee_pts = ?, actual_ret_on_risk = ?, "
-                "model_ret_on_risk = ?, zone = ?, breached_be = ?, actual_net_pts = ?, commission_usd = ? "
-                "WHERE day = ?",
-                (
-                    close_spot, payoff_pts, settle_fee_pts, actual_ret_on_risk, model_ret_on_risk, zone,
-                    int(breached_be), actual_net_pts, commission_usd, day,
-                ),
-            )
-        else:
-            self._q(
-                "UPDATE bwb_quotes SET close_spot = ?, payoff_pts = ?, settle_fee_pts = ?, actual_ret_on_risk = ?, "
-                "model_ret_on_risk = ?, zone = ?, breached_be = ? WHERE day = ?",
-                (close_spot, payoff_pts, settle_fee_pts, actual_ret_on_risk, model_ret_on_risk, zone, int(breached_be), day),
-            )
-
-    def bwb_quote_rows(self, limit: int = 1000) -> list[dict]:
-        rows = self._q("SELECT * FROM (SELECT * FROM bwb_quotes ORDER BY day DESC LIMIT ?) ORDER BY day", (int(limit),))
-        return [dict(r) for r in rows]
-
     # equity
     def record_equity(self, day: str, nlv: float, adj: float) -> None:
         self._q("INSERT INTO equity (day, nlv, adj) VALUES (?, ?, ?) ON CONFLICT(day) DO UPDATE SET nlv = excluded.nlv,"
@@ -327,13 +377,15 @@ class Journal:
     # signals
     def record_signal(self, day: str, symbol: str, score: float, setups: str, action: str, detail: str,
                       notional: float) -> None:
-        self._q("INSERT INTO signals (day, symbol, score, setups, action, detail, notional) VALUES (?, ?, ?, ?, ?, ?, ?)"
+        self._q("INSERT INTO signals (day, symbol, score, setups, action, detail, notional, tier) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
                 " ON CONFLICT(day, symbol) DO UPDATE SET score = excluded.score, setups = excluded.setups,"
-                " action = excluded.action, detail = excluded.detail, notional = excluded.notional",
-                (day, symbol, score, setups, action, detail, notional))
+                " action = excluded.action, detail = excluded.detail, notional = excluded.notional,"
+                " tier = excluded.tier",
+                (day, symbol, score, setups, action, detail, notional, tier_of(setups)))
 
     def signals(self, day: str) -> list[dict]:
-        rows = self._q("SELECT symbol, score, setups, action, detail, notional FROM signals WHERE day = ? "
+        rows = self._q("SELECT symbol, score, setups, tier, action, detail, notional FROM signals WHERE day = ? "
                        "ORDER BY score DESC", (day,))
         return [dict(r) for r in rows]
 

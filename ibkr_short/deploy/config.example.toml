@@ -1,11 +1,10 @@
-# Dual-Strategy service settings (Strategy 1: Small-Cap Gap Short + Strategy 2: 0DTE SPX Put BWB).
+# Gap-short service settings (Small-Cap 100%+ Gap + D2 Short).
 # Copy to ~/.config/gapshort/config.toml and edit.
 # Stages: "demo" (no TWS) -> "shadow" (TWS read-only) -> "paper" (paper orders) -> "live".
 mode = "paper"
 
-# Independent starting capital for Strategy 1 (Small-Cap 100%+ Gap Short)
+# Starting capital of the Gap Short ledger (used for the return figure and demo mode)
 initial_capital = 100000.0
-isolated_capital = true
 
 # TWS paper uses 7497 (live 7496). IB Gateway uses 4002 / 4001.
 tws_host = "127.0.0.1"
@@ -24,6 +23,7 @@ secrets_path = "~/.config/gapshort/secrets.json"
 decision_minutes_before_close = 15
 reconcile_minutes_after_close = 15
 
+enable_d2 = true         # Combined Max-6 book: 100%+ (S3a/S5b/I3b) fills slots first, D2 (+50..+99%) fills idle slots
 max_positions = 6
 hold_days = 3
 cooldown_days = 10
@@ -31,39 +31,113 @@ slip_per_side = 0.005
 borrow_annual = 1.50
 max_borrow_annual = 3.00
 
+# Pre-trade IBKR whatIfOrderAsync margin guard (blocks/scales orders if post-trade margin exceeds caps)
+whatif_enabled = true
+whatif_max_init_pct = 0.85
+whatif_max_maint_pct = 0.80
+whatif_max_short_maint_pct = 0.40
+
 # Phone alerts: either or both. Put tokens in secrets.json, not here.
 ntfy_url = ""            # e.g. "https://ntfy.sh/pick-a-long-random-topic-name"
 telegram_chat_id = ""
 
 [sizing]
-mode = "static"          # "static" for shadow, paper and the first live months; at full size "perbet_house"
-static_pct = 0.035       # "perbet_house": the money the year started with at kelly_mult, this year's profit at
-kelly_mult = 0.1667      #   profit_kelly_mult (1/6 and 1/3 of each short's own Kelly size)
+mode = "perbet"          # "perbet" = per-bet Kelly (kelly_mult); "static" = fixed static_pct; "perbet_house" = 1/6 -> 1/3 on YTD profit
+static_pct = 0.05
+kelly_mult = 0.145       # 1/12 starter step-in (~3.0% mean bet); daily_check (gap.kelly_stepup) alerts after 15+ signals / 30d to raise to 0.25
 profit_kelly_mult = 0.3333
-dd_limit = 0.20          # ("perbet" = kelly_mult only; "perbet_dd" = drawdown limit; kept for reference)
+dd_limit = 0.20          # ("perbet_dd" = drawdown limit; kept for reference)
 model_path = "~/gapshort/trading_system/live/model_perbet.json"
 max_position_pct = 0.10
+max_gross_pct = 0.25     # black-swan cap: total short exposure <= 25% of equity across Gap/D2 + Dux (0 = off)
 liquidity_cap_pct = 0.01
 tax_rate = 0.25
 
-[bwb]
-# Strategy 2: Vol-Scaled 0DTE SPX Put Broken-Wing Butterfly (BWB) with Earned-Money ("House-Money") Kelly Ramp
+# Steven Dux intraday setups (same $100k ledger; see trading_system/live/dux_rules.py):
+#   Gap-up short: open >= +100%, open >= $3 -> short at 10:00 ET, stop = min(high-of-day x1.02, entry x1.25), market cover 15:44.
+#   First Red Day: climax day (>= 3 green days, rising $ volume, >= 150% run, "dollar block" reached) -> short the next
+#   open unless > 50% of the run is already given back; market cover 15:44.
+# Every decision is traced rule by rule; the shadow book replays every research entry variant each day.
+[dux]
 enabled = true
-initial_capital = 100000.0
-isolated_capital = true           # true = independent $100k paper ledger; false = share the same $100k pool with Gap Short
-delta_mid = 0.20                  # 0.20 (20-delta middle short put) or 0.15 (15-delta)
-w1_sd = 0.32                      # upper wing width in 1D SD units (0.32 for 20d, 0.28 for 15d)
-w_risk_sd = 1.30                  # lower net risk width in 1D SD units
-real_curv_bps = 27.0              # empirical Cboe 0DTE wing curvature haircut in bps of W_risk
-sizing_mode = "earned_ramp"       # "earned_ramp" (from $100k W_0) or "yearly_house" (locks in Jan-1 equity every year)
-base_collat_pct = 0.075           # 7.5% collateral risk at initial/Jan-1 capital
-floor_collat_pct = 0.050          # 5.0% floor if equity dips below principal anchor
-max_collat_pct = 0.200            # 20.0% maximum collateral cap on earned profits
-profit_share = 0.50               # 50% of earned profits allocated to Kelly ramp
-max_combined_margin_pct = 0.95    # 95% IBKR maintenance margin ceiling when isolated_capital = false
-symbol = "SPX"                    # "SPX" (SPXW $100 mult) or "XSP" (Mini-SPX 1/10th size)
-use_xsp_below_nlv = 25000.0
-min_net_credit_pct = 0.0          # 0.0 = auto positive-edge floor (1.85% of risk on 20d, 1.50% on 15d); skips day below floor
-entry_timeout_sec = 90            # work 10:30 AM BAG limit for 90s then cancel unfilled (prevents resting-order adverse selection)
-entry_minutes_after_open = 60     # 10:30 AM ET post-initial-balance entry window
-client_id_offset = 1              # connects to TWS as client_id + 1 (18) alongside Gap Short (17)
+trade = true             # real orders in paper/live mode; false (code default) = virtual only
+gap_size_pct = 0.05      # share of the ledger per gap short (5% target when stacked with 50/50 Golden+CC)
+frd_size_pct = 0.05      # share of the ledger per First Red Day short
+max_gross_pct = 0.25     # shared 25% total short cap with overnight Gap/D2 shorts
+liquidity_cap_pct = 0.01 # of the dollar volume known at entry
+premarket_time = "09:20"
+entry_time = "10:00"
+exit_minutes_before_close = 16
+client_id_offset = 1     # TWS clientId 18
+
+# Golden + Coffee-Can 6/18 + 35% 3-Pillar combo bot (see trading_system/live/combo_rules.py).
+# Own $100k virtual ledger and DB (combo-{mode}.db), own TWS clientId (client_id + 2 = 19). Decides at close - 14 min
+# from live IBKR quotes, reconciles at close + 20 min. Code default: enabled = false (existing installs unaffected).
+# Suggested start: shadow (enabled = true, trade = false) -> paper orders (trade = true in paper mode) -> live.
+# NOTE ON SHORT-EDGE COUPLING: 50/50 Golden/CC is MAR-optimal (1.58) when the short edge is healthy. If live short
+# locates (<40%), MOC fills (<-1.0%), or short edge degrade, dial golden_weight/cc_weight toward 60/40 or 70/30.
+# [combo]
+# enabled = true
+# trade = false            # true = real ETF/stock orders in paper/live mode; false = virtual fills only
+# initial_capital = 100000.0
+# client_id_offset = 2     # TWS clientId 19
+# golden_weight = 0.50     # 50% Golden sleeve (S11 IEF/GLD/Cash + 20% TQQQ, trim at 28%, January R1 reload)
+# cc_enabled = true        # 50% Coffee-Can 6/18 sleeve (top 6 momentum/growth compounders, keep top 18 & >0.95*SMA200)
+# cc_weight = 0.50
+# cc_top_n = 6
+# cc_keep_n = 18
+# cc_keep_sma_mult = 0.95
+# cc_max_name_pct = 0.25   # single-name safety cap (25% of total NAV = half of the 50% CC sleeve)
+# cc_panel_path = "~/gapshort/out/sc_panel.npz"
+# cc_fund_path = "~/gapshort/data/fund_q.pkl"
+# threep_dose = 0.35       # 35% un-normalized 3-Pillar dose (TMF/TMV 33.6%, UGL 43.7%, SVIX<=12.5% NLV)
+# svix_max_pct = 0.125     # hard 12.5% NLV cap on SVIX before 3P Reg-T scaling
+# threep_weight = 0.35
+# tq_weight = 0.20
+# tq_cap = 0.28
+# reload_mode = "R1"
+# p3_weight = 0.33
+# regt_max_util = 0.75     # Reg-T guard before shorts: scales the 3-Pillar targets only to keep initial margin <= 75%
+# sgov_as_cash = true      # keep Golden's B (T-bill) reserve in settled cash (0% Reg-T margin) instead of SGOV ETF (50% margin)
+# account_buffer_pct = 0.05
+# cash_rate_annual = 0.04
+# margin_rate_annual = 0.06
+# decision_minutes_before_close = 14
+# reconcile_minutes_after_close = 20
+# min_trade_usd = 300.0
+# drift_band_pct = 0.02
+# limit_slip_bps = 15.0
+# max_spread_bps = 50.0
+# slip_bps = 2.0
+# pcs_enabled = true       # VIX >= 30 XSP put credit spread overlay (virtual unless pcs_trade)
+# pcs_trade = false        # real BAG orders: verify in paper before enabling
+# pcs_risk_pct = 0.15      # 15% of the Golden sleeve (= 7.5% of total NAV at 50% Golden); XSP multiplier is $100
+# pcs_vix_threshold = 30.0
+
+# ZAB intraday QQQ noise-area breakout module (Zarattini, Aziz & Barbon 2024; see trading_system/live/zab_rules.py).
+# [zab]
+# enabled = true
+# trade = true
+# client_id_offset = 3     # TWS clientId 20
+# target_pct_nlv = 0.60    # 60% of NLV hard cap (plus 90% initial / 80% maintenance margin caps)
+# entry_init_cap = 0.90
+# entry_maint_cap = 0.80
+
+# Put Ladder crash insurance (trading_system/live/put_rules.py): ~2x NLV of XSP puts 30% below the market,
+# sized on the unified $100k ledger (1.0x NLV monthly batch ~61d out; max 1% NLV premium per batch; limit orders only).
+# [puts]
+# enabled = true
+# trade = true             # true = real XSP put limit orders in paper/live mode; false = shadow (virtual fills only)
+# client_id_offset = 4     # TWS clientId 21
+# max_premium_pct_nlv = 0.01
+
+# Daily self-check (trading_system/live/daily_check.py) and the Scoreboard home screen. Runs every trading day at
+# close + check_minutes_after_close, writes data_dir/daily_checks/YYYY-MM-DD.json (last 400 kept), pushes one line
+# per day (push_daily) and a high-priority push when a check is bad. Read only: never sends orders.
+# Code defaults shown; the section is optional.
+# [checks]
+# enabled = true
+# check_minutes_after_close = 35   # 5..240; after the combo reconcile at close + 20
+# combo_exp_mean_daily = 0.00125   # research, combo 60/60: mean daily return (z-score: warn < -2, bad < -3)
+# combo_exp_sd_daily = 0.0135      # research, combo 60/60: daily sd
+# push_daily = true

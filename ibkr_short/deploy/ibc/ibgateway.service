@@ -1,0 +1,17 @@
+[Unit]
+Description=IB Gateway under IBC (auto-login, accepts the paper-trading warning, daily restart 23:45)
+After=graphical-session.target
+
+[Service]
+Type=simple
+Environment=DISPLAY=:0
+Environment=XAUTHORITY=%t/gdm/Xauthority
+ExecStart=%h/ibc/gatewaystart.sh -inline
+# IBC handles the daily restart itself; if IB Gateway exits for any other reason, start it again (full login).
+Restart=always
+RestartSec=60
+TimeoutStopSec=90
+KillMode=mixed
+
+[Install]
+WantedBy=default.target

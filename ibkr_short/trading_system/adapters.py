@@ -35,10 +35,10 @@ from .models import (
 )
 from .strategy_core import evaluate_candidate
 
-SEPA_ROOT = Path("/usr/local/google/home/lfesch/.gemini/jetski/scratch/minervini_sepa")
-SCRATCH_DIR = Path("/usr/local/google/home/lfesch/.gemini/jetski/scratch/smallcap_gap_short")
+SEPA_ROOT = (Path(__file__).resolve().parent.parent)
+SCRATCH_DIR = (Path(__file__).resolve().parent.parent)
 OUT_DIR = SCRATCH_DIR / "out"
-AUDIT_DIR = Path("/usr/local/google/home/lfesch/.gemini/jetski/brain/3e509893-e255-4d7e-a8e1-29900a0f488b/scratch/audit")
+AUDIT_DIR = (Path(__file__).resolve().parent.parent / 'audit')
 
 if str(SEPA_ROOT) not in sys.path:
     sys.path.insert(0, str(SEPA_ROOT))
@@ -129,6 +129,8 @@ class YahooReplayAdapter:
         self.prev_dv50 = a01.shift(a01.sma(np.nan_to_num(self.DV, nan=0.0), 50), 1)
         self.s200_prev = a01.shift(a01.sma(self.C, 200), 1)
         self.hi52_prev = a01.shift(a01.rmax(self.H, 252), 1)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            self.prev_surge = a01.shift(self.H, 1) / a01.shift(self.C, 2) - 1.0
 
         liq_prev = (self.prev_raw >= 10.0) & (self.prev_dv50 >= 5e6) & np.isfinite(self.prev_c)
         ranks = (
@@ -193,6 +195,8 @@ class YahooReplayAdapter:
                 self.prev_c = a01.shift(self.C, 1)
                 self.s200_prev = a01.shift(a01.sma(self.C, 200), 1)
                 self.hi52_prev = a01.shift(a01.rmax(self.H, 252), 1)
+                with np.errstate(divide="ignore", invalid="ignore"):
+                    self.prev_surge = a01.shift(self.H, 1) / a01.shift(self.C, 2) - 1.0
 
         # Optional Split-Fixed Point-in-Time EDGAR MCap & Shares
         if include_edgar_pit:
@@ -241,6 +245,14 @@ class YahooReplayAdapter:
             fee_rate_annual=cfg.borrow_annual,
             bid_ask_spread_pct=cfg.slip_per_side,
             source="modeled",
+        )
+        missing_slb_bq = BorrowQuote(
+            ticker="MISSING_SLB",
+            shortable=False,
+            available_shares=0,
+            fee_rate_annual=cfg.borrow_annual,
+            bid_ask_spread_pct=cfg.slip_per_side,
+            source="ibkr_slb_missing",
         )
 
         for k, t in enumerate(range(t0, t1)):
@@ -292,6 +304,7 @@ class YahooReplayAdapter:
                         corrupt_vendor_bar=bool(self.bad_vendor_mask[t, j_int]),
                         pit_mcap_prev=float(self.mcap_prev[t, j_int]),
                         pit_shares_prev=float(self.sh_prev[t, j_int]),
+                        prev_surge=float(self.prev_surge[t, j_int]),
                     )
                     bar = BarSnapshot(
                         date=dt,
@@ -306,7 +319,7 @@ class YahooReplayAdapter:
                         raw_close=float(self.RAW[t, j_int]),
                         dollar_vol=float(self.DV[t, j_int]),
                     )
-                    bq = borrow_quotes.get(sym, default_bq) if borrow_quotes is not None else default_bq
+                    bq = borrow_quotes.get(sym, missing_slb_bq) if borrow_quotes is not None else default_bq
                     cand_inputs.append((pre, bar, bq))
 
             engine.on_market_day(

@@ -1,16 +1,12 @@
-# Dual-Strategy IBKR Trading Bot — Complete Ubuntu PC Setup Guide
-**(`Strategy 1: Small-Cap 100%+ Gap Short` + `Strategy 2: Vol-Scaled 0DTE SPX Put BWB`)**
+# Gap-Short IBKR Trading Bot — Complete Ubuntu PC Setup Guide
+**(`Small-Cap 100%+ Gap + D2 Short (1/4 Kelly)`)**
 
-This repository contains the complete, self-contained trading service that runs two uncorrelated (`r ≈ 0.00`) automated strategies side-by-side against **IB Gateway** (or **TWS**) on your Ubuntu PC, controlled from an installable phone web app (PWA) over Tailscale HTTPS:
+This repository contains the complete, self-contained trading service that runs the automated small-cap gap-short strategy against **IB Gateway** (or **TWS**) on your Ubuntu PC, controlled from an installable phone web app (PWA) over Tailscale HTTPS:
 
-1. **Strategy 1 — Small-Cap 100%+ Gap Short (`clientId = 17`):**
-   - Scans at **15:45 ET** (15 min before the 16:00 ET close; 12:45 ET on half-days) for 100%+ small-cap gap/surge exhaustion (`S3a`, `S5b`, `I3b`).
-   - Checks live IBKR short availability (`shortableShares`) and borrow fee rate (`<= 300%/yr`).
-   - Submits 3-leg OCA short brackets (`LOC` entry + server-side `STP` loss cap + `LMT` profit target), sends Day-3 `MOC` exits, and reconciles at **16:15 ET**.
-2. **Strategy 2 — Vol-Scaled 0DTE SPX Put BWB (`clientId = 18`):**
-   - Checks the causal `F1: VIX1D < VIX` contango gate at **10:30 AM ET**.
-   - Builds the volatility-scaled 4-leg `SPXW` (or `XSP`) Put Broken-Wing Butterfly (`+1 K_hi Put, -2 K_mid Put, +1 K_lo Put`), snapshots live IBKR/Cboe NBBO leg quotes (`Model Mid` vs `Live 10:30 Mid`), and enforces a pre-trade minimum net credit floor (`1.85%` of `W_risk` on `20Δ`, `1.50%` on `15Δ`) plus a hard `90s` timeout cancel so unfilled limits never hang open intraday.
-   - Sizes contracts using the **Earned-Money / Yearly House-Money Kelly Ramp (`7.5% -> 20.0%`)**, submits the Cboe `BAG` combo credit order, reconciles 4:00 PM ET cash settlement at **16:15 ET**, and decomposes **Wrong Model Error vs Extra Slippage vs True Remaining Edge** live in the **Report** tab.
+1. **Small-Cap Gap + D2 Short (`clientId = 17`, Combined Book at `1/4 Kelly`):**
+   - Scans at **15:45 ET** (15 min before the 16:00 ET close; 12:45 ET on half-days) across two mutually exclusive exhaustion tiers: **Tier 1 (`100%+` gap/surge: `S3a`, `S5b`, `I3b`)** gets slot priority, and **Tier 2 (`D2`: `+50%..+99%` `< SMA200` bagholder dilution fade)** fills any remaining open slots up to `max_positions = 12`, with total short exposure capped at `35%` of equity (`max_gross_pct = 0.35`: a new short is trimmed or skipped if it would push the book past the cap; open shorts are never touched).
+   - Sizes each position at **`1/4` of its per-bet joint Kelly fraction** (`mode = "perbet"`, `kelly_mult = 0.25`, capped at `10%` per short, `1%` of event dollar volume, and FINRA 4210 short margin), and checks live IBKR short availability (`shortableShares`) and borrow fee rate (`<= 300%/yr`).
+   - Submits 3-leg OCA short brackets (`MOC` entry + `STP` loss cap + `LMT` `+35%` profit target) for `100%+` setups and 2-leg stop-only OCA brackets (`MOC` entry + `min(+20%, High*1.01)` `STP` loss cap, held to Day-3 `MOC` cover) for `D2` setups, reconciling at **16:15 ET**.
 
 ---
 
@@ -23,7 +19,7 @@ You do **not** need to run the installation steps manually. We included an all-i
    cd /path/to/ibkr_short
    bash install_pc.sh
    ```
-2. **Or if you copied `install_pc.sh` and `dist/gapshort-live-20261028.tar.gz` to `~/Downloads` on your PC:**
+2. **Or if you copied `install_pc.sh` and `dist/gapshort-live-20261105.tar.gz` to `~/Downloads` on your PC:**
    ```bash
    cd ~/Downloads
    bash install_pc.sh
@@ -31,14 +27,14 @@ You do **not** need to run the installation steps manually. We included an all-i
 
 ### What `bash install_pc.sh` Does Automatically:
 - **Step 1**: Checks Python 3, installs `python3-venv` / `pip` / `curl` if missing, enables NTP clock sync, and prevents Ubuntu from sleeping/suspending during market hours.
-- **Step 2**: Creates `~/gapshort` and unpacks/copies both bots (`Gap Short` + `0DTE SPX Put BWB`) into `~/gapshort`.
+- **Step 2**: Creates `~/gapshort` and unpacks/copies the bot into `~/gapshort`.
 - **Step 3**: Creates `~/gapshort/.venv`, installs all Python dependencies (`numpy`, `pandas`, `ib_async`, `fastapi`, `uvicorn`), and runs a strategy math self-test.
-- **Step 4**: Auto-detects whether **IB Gateway (`port 4002`)** or **TWS (`port 7497`)** is listening, asks whether you want **Independent (`2 × $100k`)** or **Shared (`1 × $100k` with Jan-1 lock & `95%` margin guard)** mode, and writes `~/.config/gapshort/config.toml`.
+- **Step 4**: Auto-detects whether **IB Gateway (`port 4002`)** or **TWS (`port 7497`)** is listening and writes `~/.config/gapshort/config.toml`.
 - **Step 5**: Prompts you to set your web/phone dashboard password (`~/.config/gapshort/secrets.json`).
 - **Step 6**: Installs, enables, and starts the background `systemd` service (`gapshort.service`) and verifies `http://localhost:8787` is live.
 - **Step 7**: Runs a live API diagnostic (`check`) against IB Gateway if open, checks Tailscale, and prints a color-coded **`[OK]` / `[WARN]` / `[FAIL]`** summary with the exact next steps required.
 
-*(Non-interactive flags are also supported: `bash install_pc.sh --yes --port 4002` or `bash install_pc.sh --yes --port 4002 --shared-100k`.)*
+*(Non-interactive flags are also supported: `bash install_pc.sh --yes --port 4002`.)*
 
 ---
 
@@ -46,8 +42,8 @@ You do **not** need to run the installation steps manually. We included an all-i
 
 - **No — you do NOT need to install any external `gapshort` package first.**
 - **`~/gapshort` is simply the folder name on your Ubuntu PC where you unpack this bot.**
-  - All the bot code is packaged inside `dist/gapshort-live-20261028.tar.gz` (located at `~/work_files/ibkr_short/dist/gapshort-live-20261028.tar.gz` on your work machine).
-  - When you run `mkdir -p ~/gapshort` and `tar -xzf gapshort-live-20261028.tar.gz -C ~/gapshort` on your Ubuntu PC (shown in Step 3 below), that creates the `~/gapshort` folder and puts the entire bot inside it.
+  - All the bot code is packaged inside `dist/gapshort-live-20261105.tar.gz` (located at `~/work_files/ibkr_short/dist/gapshort-live-20261105.tar.gz` on your work machine).
+  - When you run `mkdir -p ~/gapshort` and `tar -xzf gapshort-live-20261105.tar.gz -C ~/gapshort` on your Ubuntu PC (shown in Step 3 below), that creates the `~/gapshort` folder and puts the entire bot inside it.
   - **What if you copied the whole `ibkr_short` folder directly to your PC?** If you copied `~/work_files/ibkr_short` to your PC (e.g. to `~/ibkr_short`), it is already the exact same code — just rename or symlink it to `~/gapshort` (`mv ~/ibkr_short ~/gapshort` or `ln -s ~/ibkr_short ~/gapshort`) so the `systemd` service file (`deploy/gapshort.service`) finds `~/gapshort` automatically.
 
 ---
@@ -56,9 +52,7 @@ You do **not** need to run the installation steps manually. We included an all-i
 
 In **IBKR Client Portal** (*Settings → User Settings → Market Data Subscriptions*), verify these subscriptions are active on your main account and that **Share real-time market data with Paper Trading account** is turned **ON**:
 
-1. **US Securities Snapshot and Futures Value Bundle** (`$10/mo`, waived at `$30/mo` commissions) — required for US equities (`Strategy 1: Gap Short`).
-2. **US Equity and Options Add-On Streaming Bundle (OPRA)** (`$4.50/mo`) — required for real-time `SPXW` / `XSP` 0DTE option chains and quotes (`Strategy 2: 0DTE Put BWB`).
-3. **Cboe One / Cboe Global Indices** (`~$2.50/mo`) — required for real-time `SPX`, `VIX`, and `VIX1D` index ticks at `10:30 AM ET`.
+1. **US Securities Snapshot and Futures Value Bundle** (`$10/mo`, waived at `$30/mo` commissions) — required for US equities.
 
 ---
 
@@ -70,7 +64,7 @@ Open a terminal on your Ubuntu PC and install the standard Python virtualenv too
 # 1. Install Python venv, pip, and curl
 sudo apt update && sudo apt install -y python3-venv python3-pip curl
 
-# 2. Keep the system clock synced with NTP (options & MOC cutoffs are exact to the second)
+# 2. Keep the system clock synced with NTP (LOC / MOC cutoffs are exact to the second)
 sudo timedatectl set-ntp true
 timedatectl              # Verify it prints: "System clock synchronized: yes"
 
@@ -89,7 +83,7 @@ Also in Ubuntu Desktop Settings:
 
 ## Step 2. Configure IB Gateway (Recommended) or TWS on the PC (Once)
 
-**IB Gateway is preferred over full TWS** for unattended bots: it speaks the exact same IBKR API socket protocol, supports multiple simultaneous `clientId` connections (`17` and `18`), uses ~80% less RAM/CPU, and has no chart/order-ticket GUI popups.
+**IB Gateway is preferred over full TWS** for unattended bots: it speaks the exact same IBKR API socket protocol, uses ~80% less RAM/CPU, and has no chart/order-ticket GUI popups.
 
 ### Option 2A: Using IB Gateway (Recommended)
 1. Launch **IB Gateway** on your PC, select **IB API**, toggle **Paper Trading**, and log in.
@@ -123,18 +117,18 @@ If you use full TWS instead of IB Gateway, open **File → Global Configuration*
 
 ## Step 3. Unpack and Install the Bot into `~/gapshort` on the PC (Once)
 
-Copy `dist/gapshort-live-20261028.tar.gz` and `dist/gapshort-live-20261028.tar.gz.sha256` from your work machine (`~/work_files/ibkr_short/dist/`) into `~/Downloads` on your Ubuntu PC.
+Copy `dist/gapshort-live-20261105.tar.gz` and `dist/gapshort-live-20261105.tar.gz.sha256` from your work machine (`~/work_files/ibkr_short/dist/`) into `~/Downloads` on your Ubuntu PC.
 
 Then run these commands on your Ubuntu PC to create `~/gapshort`, set up its isolated Python `.venv`, create `~/.config/gapshort/config.toml`, and set your phone web-app password:
 
 ```bash
 # 1. Verify the archive checksum
 cd ~/Downloads
-sha256sum -c gapshort-live-20261028.tar.gz.sha256    # Must print: OK
+sha256sum -c gapshort-live-20261105.tar.gz.sha256    # Must print: OK
 
 # 2. Create ~/gapshort and unpack the bot into it
 mkdir -p ~/gapshort
-tar -xzf gapshort-live-20261028.tar.gz -C ~/gapshort
+tar -xzf gapshort-live-20261105.tar.gz -C ~/gapshort
 
 # 3. Create the Python virtual environment inside ~/gapshort/.venv and install dependencies
 cd ~/gapshort
@@ -154,24 +148,21 @@ cp deploy/config.example.toml ~/.config/gapshort/config.toml
 
 ---
 
-## Step 4. Configure `config.toml` (Port + Independent vs. Shared `$100k` Capital)
+## Step 4. Configure `config.toml` (Port)
 
-Open `~/.config/gapshort/config.toml` in a text editor (`nano ~/.config/gapshort/config.toml`) and choose **Option A** or **Option B** below.
+Open `~/.config/gapshort/config.toml` in a text editor (`nano ~/.config/gapshort/config.toml`) and check the settings below.
 
 > **Important for IB Gateway users:** Make sure `tws_port = 4002` (for IB Gateway Paper) or `tws_port = 4001` (for IB Gateway Live). If using full TWS, use `7497` (Paper) / `7496` (Live).
 
-### Option A: Two Independent `$100,000` Paper Ledgers (`$200,000` Total — Default for Paper Monitoring)
-Each strategy tracks and compounds its own isolated `$100,000` ledger (`gapshort-paper.db` and `bwb-paper.db`) so you can monitor both strategies completely independently side-by-side:
-
 ```toml
-mode = "paper"
+mode = "paper"                   # or "live" (with allow_live = true and tws_port = 4001)
 tws_host = "127.0.0.1"
 tws_port = 4002                  # 4002 for IB Gateway Paper (7497 for TWS Paper)
 client_id = 17
 allow_live = false
 
-initial_capital = 100000.0
-isolated_capital = true
+initial_capital = 100000.0       # starting capital of the Gap Short ledger
+enable_d2 = true                 # Combined book: 100%+ priority + D2 (+50..+99%) idle-slot fill
 
 http_host = "127.0.0.1"
 http_port = 8787
@@ -179,67 +170,22 @@ data_dir = "~/.local/share/gapshort"
 secrets_path = "~/.config/gapshort/secrets.json"
 
 [sizing]
-mode = "static"                  # "static" (3.5%/short) or "perbet_house" (1/6 -> 1/3 Kelly on YTD profit)
-static_pct = 0.035
-
-[bwb]
-enabled = true
-initial_capital = 100000.0
-isolated_capital = true
-delta_mid = 0.20                 # 0.20 (20-delta Put BWB) or 0.15 (15-delta Put BWB)
-w1_sd = 0.32                     # 0.32 for 20-delta, 0.28 for 15-delta
-w_risk_sd = 1.30
-sizing_mode = "earned_ramp"      # "earned_ramp" or "yearly_house" (7.5% -> 20.0% on earned profit)
-base_collat_pct = 0.075
-floor_collat_pct = 0.050
-max_collat_pct = 0.200
-profit_share = 0.50
-symbol = "SPX"                   # "SPX" (SPXW) or "XSP" (Mini-SPX, 1/10th size)
-entry_minutes_after_open = 60    # 10:30 AM ET entry
-client_id_offset = 1             # Connects on client_id 18 alongside Gap Short on 17
-```
-
-### Option B: Shared `$100,000` Capital Pool (`1 × $100k` Return-Stacked with `yearly_house` & `95%` Margin Guard)
-Because `0DTE Put BWB` only uses margin intraday (`10:30 AM – 4:00 PM ET`, `0%` overnight) while `Gap Short` enters at the close (`3:50–4:00 PM ET`) and holds overnight, both strategies can share the **exact same `$100,000` capital pool** with the **Yearly `Jan-1` House-Money Lock (`yearly_house`)** and the **`95%` Combined IBKR Margin Guard**:
-
-```toml
-mode = "paper"                   # or "live" (with allow_live = true and tws_port = 4001)
-tws_host = "127.0.0.1"
-tws_port = 4002                  # 4002 for IB Gateway Paper (4001 for IB Gateway Live)
-client_id = 17
-allow_live = false
-
-initial_capital = 100000.0
-isolated_capital = false         # Share the same $100k account equity
-
-http_host = "127.0.0.1"
-http_port = 8787
-data_dir = "~/.local/share/gapshort"
-secrets_path = "~/.config/gapshort/secrets.json"
-
-[sizing]
-mode = "perbet_house"            # or "static" during initial paper/live rollout
-kelly_mult = 0.1667              # 1/6 Kelly on Jan-1 capital
-profit_kelly_mult = 0.3333       # 1/3 Kelly on this year's net profit
+mode = "perbet"                  # 1/4 of each short's own joint-haircut Kelly size ("static" or "perbet_house" also supported)
+kelly_mult = 0.25
+profit_kelly_mult = 0.3333
+max_position_pct = 0.10
+max_gross_pct = 0.35
 model_path = "~/gapshort/trading_system/live/model_perbet.json"
 
-[bwb]
+[dux]                            # Steven Dux intraday setups, same ledger (see "Dux intraday setups" below)
 enabled = true
-initial_capital = 100000.0
-isolated_capital = false         # Share the same $100k pool & check Gap Short's active margin at 10:30 AM
-delta_mid = 0.15                 # 0.15 (15-delta, w1_sd = 0.28) or 0.20 (20-delta, w1_sd = 0.32)
-w1_sd = 0.28
-w_risk_sd = 1.30
-sizing_mode = "yearly_house"     # Locks in max($100k, Jan-1 equity) every year
-base_collat_pct = 0.075
-floor_collat_pct = 0.050
-max_collat_pct = 0.200
-profit_share = 0.50
-max_combined_margin_pct = 0.95   # Ensures Gap Short FINRA 4210 margin + BWB margin never exceeds 95%
-symbol = "SPX"
-entry_minutes_after_open = 60
-client_id_offset = 1
+trade = true                     # real orders in paper/live mode; false (code default) = virtual only
+gap_size_pct = 0.10
+frd_size_pct = 0.10
+max_gross_pct = 1.0
 ```
+
+> Config files from older versions may still contain a `[bwb]` section or an `isolated_capital` line. They are ignored (a warning is logged), and you can delete them.
 
 ---
 
@@ -251,9 +197,7 @@ client_id_offset = 1
    ~/gapshort/.venv/bin/python -m trading_system.live.main check --config ~/.config/gapshort/config.toml
    ```
 
-   This verifies:
-   - `Gap Short` connects on `clientId = 17`, reads account NetLiquidation, and fetches US stock bars.
-   - `0DTE SPX Put BWB` connects on `clientId = 18`, qualifies `SPX`, `VIX`, `VIX1D`, and builds a live `SPXW` BWB candidate.
+   This verifies that `Gap Short` connects on `clientId = 17`, reads account NetLiquidation, and fetches US stock bars.
 
 2. **Test a manual foreground run in your browser:**
 
@@ -261,7 +205,7 @@ client_id_offset = 1
    ~/gapshort/.venv/bin/python -m trading_system.live.main run --config ~/.config/gapshort/config.toml
    ```
 
-   Open `http://localhost:8787` in your PC browser, log in with the password you set in Step 3, and verify you see the top strategy selector (**`Both`** | **`Gap Short`** | **`0DTE BWB`**). Press `Ctrl+C` in the terminal to stop the manual run.
+   Open `http://localhost:8787` in your PC browser, log in with the password you set in Step 3, and verify the Gap Short dashboard loads. Press `Ctrl+C` in the terminal to stop the manual run.
 
 3. **Enable the `systemd` background service so it runs 24/7 automatically:**
 
@@ -274,7 +218,7 @@ client_id_offset = 1
    systemctl --user status gapshort        # Should show: active (running)
    ```
 
-   To watch live logs from both strategies at any time:
+   To watch live logs at any time:
    ```bash
    journalctl --user -u gapshort -f        # Press Ctrl+C to stop watching logs
    ```
@@ -317,32 +261,131 @@ On your phone:
 
 ## Step 7. Daily Automatic Schedule & CLI Commands
 
-| Time (New York ET) | Bot | Action |
-| :--- | :--- | :--- |
-| **10:30 AM ET** | **Strategy 2 (`0DTE Put BWB`)** | Reads `SPX`, `VIX`, `VIX1D` from IB Gateway (`clientId 18`), checks `F1: VIX1D < VIX`, sizes contracts via Earned-Money / Yearly House Kelly (`7.5% -> 20%`), checks the `95%` combined margin guard, and submits the 4-leg `SPXW`/`XSP` `BAG` credit spread. |
-| **15:45 PM ET** | **Strategy 1 (`Gap Short`)** | Scans US stocks (`clientId 17`), filters 100%+ gap/surge candidates, checks IBKR short availability & fee rate (`<= 300%/yr`), submits 3-leg OCA short brackets, and sends Day-3 `MOC` exits. |
-| **16:15 PM ET** | **Both Bots** | Reconciles fills, settles the 0DTE `SPXW` spread at 4:00 PM cash close, updates both SQLite ledgers (`gapshort-{mode}.db` and `bwb-{mode}.db`), updates the **Report** tab (`Actual vs Backtest Twin vs Expected Edge`), and sends your daily summary notification. |
+| Time (New York ET) | Action |
+| :--- | :--- |
+| **15:45 PM ET** | Scans US stocks (`clientId 17`), filters `100%+` (`S3a/S5b/I3b`) priority + `D2` (`+50..+99%`) idle-fill candidates, sizes at `1/4` per-bet Kelly, checks IBKR short availability & fee rate (`<= 300%/yr`), submits 3-leg (`100%+`) / 2-leg (`D2`) OCA short brackets, and sends Day-3 `MOC` exits. |
+| **16:15 PM ET** | Reconciles fills, updates the SQLite ledger (`gapshort-{mode}.db`), updates the **Report** tab (`Actual vs Backtest Twin vs Expected Edge`), and sends your daily summary notification. |
+| **09:20 AM ET** | **Dux:** Pre-market scan (`clientId 18`): scanner + watch list, pre-market gap / volume and shortable shares for every gapper of +50% or more. |
+| **09:31 AM ET** | **Dux:** Reads the 9:30 open from 1-minute bars, checks the gap-short universe (open `>= +100%`, open `>= $3`, prior close `<= $60`, 50-day $ volume `< $150M`). First Red Day plans from the previous evening are checked against the open (not more than 50% of the run given back) and shorted at market with a stop. |
+| **10:00 AM ET** | **Dux:** Gap shorts at market, stop = `min(high of day x 1.02, entry x 1.25)`, `10%` of the ledger each (caps: 1% of the dollar volume traded so far, shortable shares, margin, all Dux shorts `<= 100%` of the ledger). |
+| **15:44 PM ET** | **Dux:** Cancels Dux stops and covers what is left with market orders (the Dux book is flat every night; no Dux order sits in the closing auction). |
+| **16:12 PM ET** | **Dux:** Books fills, replays the day's 1-minute bars through every research entry variant (shadow book = live edge estimate), and finds tomorrow's First Red Day candidates (climax day + dollar block). |
 
 ### Handy Manual CLI Commands
 ```bash
-# Check live status & JSON snapshot of both bots
-~/gapshort/.venv/bin/python -m trading_system.live.main status --config ~/.config/gapshort/config.toml
+# Test the connection, the scanner, short availability and the Dux data feeds (1-minute bars, market cap)
+~/gapshort/.venv/bin/python -m trading_system.live.main check --config ~/.config/gapshort/config.toml
 
-# Trigger an on-demand 0DTE BWB scan right now
-~/gapshort/.venv/bin/python -m trading_system.live.main bwb-scan-now --config ~/.config/gapshort/config.toml
-
-# Trigger an on-demand Gap Short scan right now
-~/gapshort/.venv/bin/python -m trading_system.live.main scan-now --config ~/.config/gapshort/config.toml
+# One day of Dux decisions: every rule checked (value vs threshold), trades, and the live edge per entry variant
+~/gapshort/.venv/bin/python -m trading_system.live.main dux-report --config ~/.config/gapshort/config.toml --day 2026-11-06
 
 # Reset the Jan-1 House-Money anchor to current equity (e.g., after a capital deposit/withdrawal)
 ~/gapshort/.venv/bin/python -m trading_system.live.main reset-year-start --config ~/.config/gapshort/config.toml
+
+# Which tier got filled: 100%+ gap short (GAP) vs D2 - orders, fills, no-fills, win rate, P&L, avg bet size
+~/gapshort/.venv/bin/python -m trading_system.live.main tier-report --config ~/.config/gapshort/config.toml --since 2026-11-01
+# ...and export every filled short with its tier to a CSV
+~/gapshort/.venv/bin/python -m trading_system.live.main tier-report --config ~/.config/gapshort/config.toml --csv ~/tiers.csv
+
+# Grep the log for tier-tagged events ([GAP] / [D2] orders, fills, covers, no-fills, daily 'Fills today' line)
+journalctl --user -u gapshort --since today --no-pager | grep -E '\[(GAP|D2)\]|Fills today'
+```
+
+### Dux intraday setups (same $100k ledger)
+
+Two setups from Steven Dux, re-tested with bug-fixed code before going in (research: `ib_turtle/dux_v2`):
+
+* **Gap-up short** — stocks that open `>= +100%` above the prior close. Shorting the 9:30 open showed only `+2.9%`/trade
+  (2024-26, 1-minute data); waiting until 10:00 gave `+5.3%` to `+5.5%` (t `~3.4`, positive every year), so the bot
+  shorts at 10:00 with the stop capped at `+25%`. Dux's sector / market-cap / float filters did not hold up
+  out-of-sample and are recorded but not applied.
+* **First Red Day** — after a run of `>= 3` green days with rising dollar volume (`>= 150%` range), when the last day
+  traded the **dollar block** for the stock's starting market cap (`<= $50M -> $1B`, `<= $150M -> $3B`,
+  `<= $300M -> $5B`): short the next open. 2019-26: 20 trades, 80% winners, `+13%`/trade (too few to be sure).
+
+Both are intraday (covered at the close every day). With `trade = true` they send real orders in paper/live mode; with
+`trade = false`, in shadow mode, or while paused they are tracked as virtual trades. Every decision is stored rule by
+rule in `dux-{mode}.db` (trace, data snapshots, borrow at 9:20 / 9:31 / 10:00, trades with their research twin,
+shadow book) and shown in the app's **Dux** tab. Settings live in the `[dux]` table (see `deploy/config.example.toml`);
+a config without `[dux]` runs the Dux book virtually (code default `trade = false`); `install_pc.sh` writes or
+appends a `[dux]` table with `trade = true` (real paper orders, 10% / 10%) and prints a warning when it does.
+
+Needs at least $25k in a margin account (pattern-day-trader rule).
+
+Dux tests on the PC (no TWS needed; the API test needs `httpx` and otherwise skips):
+
+```bash
+cd ~/gapshort && .venv/bin/python tests/test_dux.py
+```
+
+### Golden+3P combo bot (own $100k virtual ledger)
+
+A second, independent end-of-day book that runs next to the shorts bot (code: `trading_system/live/combo_*.py`):
+
+* **Golden sleeve (60% of combo NAV):** S11 safe reserve (IEF / GLD / SGOV by their 200-day SMA, set monthly) plus 20%
+  TQQQ, trimmed back to 20% above 28%, January reload with the R1 rule (only above the QQQ 200-day SMA, else wait for
+  QQQ > 1.03 x SMA200).
+* **3-Pillar sleeve (60% of combo NAV):** P1 bond month-end cycle (TMF in the last days, TMV in the first 7 trading
+  days), P2 UGL in the first 4 trading days, P3 SVIX (33%) on Mon/Wed/Fri when the VIX term structure is calm. A pillar
+  whose data is missing or stale goes flat. A Reg-T guard scales only the 3-Pillar targets so the requirement stays
+  `<= 95%` of combo NAV.
+* **PCS overlay:** when the prior VIX close is `>= 30`, a 30-delta / 10-delta XSP put credit spread (about 30 DTE) sized
+  at 10% of the Golden sleeve. **The XSP multiplier is $100** (the original playbook used 10, which over-sizes 10x).
+  Virtual by default; its P&L sits in a separate table and the app shows NAV "ETF ledger" and "incl. virtual PCS".
+
+Schedule: decides at close - 14 min (15:46 ET; 12:46 on half-days) from live IBKR quotes, SELLs first, then BUYs
+(marketable limits, spread guard, never more than AvailableFunds minus a 5% buffer), reconciles at close + 20 min.
+Orders use `cb-` refs on clientId 19, so the gap-short and Dux books ignore them. Data comes from IBKR only.
+
+Enable (in `~/.config/gapshort/config.toml`, then restart the service):
+
+1. **Shadow:** `[combo]` with `enabled = true`, `trade = false` - virtual fills at the live quotes, journal
+   `combo-{mode}.db`, the app's **Golden+3P** and **Compare** tabs (shorts ledger vs combo, monthly / yearly returns,
+   max drawdown, Sharpe, correlation).
+2. **Paper:** `trade = true` with `mode = "paper"`; check fills, the Reg-T line and the account buffer for a few weeks.
+3. **Live** only after that. Keep `pcs_trade = false` until real `BAG` orders were checked in paper
+   (**verify in paper before enabling**).
+
+IBKR permissions: US ETFs (TQQQ, IEF, GLD, SGOV, TMF, TMV, UGL, SVIX, plus SPY/TLT/VIXY/QQQ quotes) and CBOE index data
+(VIX, VIX9D, VIX3M); XSP options trading permission only for `pcs_trade = true`. SVIX / TMF / TMV / UGL may carry
+higher house margin than Reg-T; check it in paper.
+
+```bash
+~/gapshort/.venv/bin/python -m trading_system.live.main compare-report --config ~/.config/gapshort/config.toml [--csv ~/compare.csv]
+cd ~/gapshort && .venv/bin/python tests/test_combo.py
+```
+
+### Scoreboard (app home screen) and daily self-check
+
+The app opens on the **Scoreboard**: one card per strategy (Gap+D2, Dux, Golden+3P) plus the shorts ledger and the
+total, with P&L today / period / all-time, return, trades, W/L, win rate, payoff, profit factor, max drawdown and Sharpe
+(shown after 20 trading days), a cumulative P&L chart and a status dot. Period switch: All / YTD / MTD / 30d. W/L is
+per closed trade for Gap+D2 and Dux, and per closed round-trip (a lot opened from 0 and closed back to 0) for
+Golden+3P. All earlier tabs are under **Details**; **Controls** has pause / resume / kill. Data: `GET /api/scoreboard`
+(read only, from the journals).
+
+Every trading day at close + 35 min the service runs a deterministic self-check (schedule ran, Gap+D2 vs backtest twin,
+Dux rule traces, combo decision recomputed from its journaled inputs, ledger vs IBKR positions, Reg-T, PCS state, live
+return z-score vs the research expectation, data sanity). It writes `~/.local/share/gapshort/daily_checks/YYYY-MM-DD.json`
+(last 400 kept), pushes one line ("Daily check ✓ all ok | Gap +$x, Dux +$y, Golden+3P +$z") and a high-priority push
+when a check is `bad`. Settings: `[checks]` in `deploy/config.example.toml`.
+
+```bash
+~/gapshort/.venv/bin/python -m trading_system.live.main daily-check --config ~/.config/gapshort/config.toml [--day 2026-11-05] [--no-push]
+# Push a note (e.g. an external reviewer's summary over ssh); body from stdin, max 3,500 characters
+echo "all good" | ~/gapshort/.venv/bin/python -m trading_system.live.main send-note --config ~/.config/gapshort/config.toml --title "Review"
+cd ~/gapshort && .venv/bin/python tests/test_scoreboard.py
 ```
 
 ---
 
 ## Step 8. Updating the PC to a New Package Version
 
-When copying a new `gapshort-live-YYYYMMDD.tar.gz` to your PC:
+**Easiest:** copy `install_pc.sh` and the new `gapshort-live-YYYYMMDD.tar.gz` (+ `.sha256`) to `~/Downloads` and run
+`bash install_pc.sh` again. It keeps your config, password and journals, removes retired modules (the 0DTE
+`bwb_*.py` files) and adds a `[dux]` table to an older config.
+
+Manual update (then delete `~/gapshort/trading_system/live/bwb_*.py` and add `[dux]` to the config yourself):
 
 ```bash
 cd ~/Downloads
@@ -372,13 +415,52 @@ IB Gateway requires a weekly 2FA login (usually Sunday). Because IBKR allows onl
 
 ---
 
+## Step 9b. IBC: Automatic IB Gateway Login and Restarts
+
+IB Gateway runs under [IBC](https://github.com/IbcAlpha/IBC) 3.24.2 (`~/ibc`, systemd user unit `ibgateway.service`).
+IBC logs in with the stored paper login, accepts the paper-trading warning (which blocks API connections until clicked),
+restarts IB Gateway daily at 23:45 Israel time (16:45 ET) and does a full re-login on Sundays at 13:00. If IB Gateway
+exits for any other reason, systemd starts it again after 60 s. Files: `deploy/ibc/` in this repo.
+
+```bash
+python3 ~/ibc/set_credentials.py                # store / change the IBKR paper login (hidden prompt, file mode 600)
+systemctl --user status ibgateway                # is IB Gateway running under IBC?
+journalctl --user -u ibgateway -n 50 --no-pager  # IBC / IB Gateway start log (more in ~/ibc/logs)
+python3 ~/ibc/open_gateway.py --list             # the Gateway's windows on the PC screen (changes nothing)
+```
+
+**Desktop icon.** IBC renames IB's own start script (`~/Jts/ibgateway/<version>/ibgateway` -> `ibgateway1`) so that
+nothing can start a second Gateway outside IBC. IB's stock desktop icon and app-menu entry point at the old name, so
+they do nothing. The `IB Gateway` icon on the desktop and in Activities runs `~/ibc/open_gateway.py` instead: it starts
+`ibgateway.service` if it is not running, otherwise brings the Gateway window to the front, and closes the
+`Login Messages` window (after a full login it only shows IBKR's web login page and covers the Gateway). It closes no
+other window. Closing the Gateway's main window shuts the Gateway down; systemd starts it again after 60 s, or at once
+from the icon. Install (IB's installer adds its own, dead, `IB Gateway <version>` icon again after a Gateway upgrade;
+delete that one):
+
+```bash
+cp deploy/ibc/open_gateway.py ~/ibc/ && chmod 755 ~/ibc/open_gateway.py
+cp ~/Jts/ibgateway/*/.install4j/ibgateway.png ~/ibc/ibgateway.png
+sed "s|@HOME@|$HOME|g" deploy/ibc/ib-gateway.desktop > ~/.local/share/applications/ib-gateway.desktop
+sed "s|@HOME@|$HOME|g" deploy/ibc/ib-gateway.desktop > ~/Desktop/"IB Gateway.desktop"
+chmod 755 ~/Desktop/"IB Gateway.desktop" && gio set ~/Desktop/"IB Gateway.desktop" metadata::trusted true
+```
+
+Undo IBC: `systemctl --user disable --now ibgateway`, rename `ibgateway1` back to `ibgateway` in
+`~/Jts/ibgateway/<version>/`, then start IB Gateway from IB's own icon (parked in `~/ibc/backup-20261123/`).
+
+Phone alerts go to the private ntfy topic in `ntfy_url` (install the ntfy app and subscribe to it). On trading days the
+bot sends a high-priority alert if IB Gateway is still unreachable at 08:30 ET (then hourly), and "back online" after.
+
+---
+
 ## Step 10. Troubleshooting
 
 | Symptom | Fix |
 | :--- | :--- |
 | `check` says it cannot reach IB Gateway / TWS | Ensure IB Gateway is open and logged in, and that `tws_port = 4002` in `~/.config/gapshort/config.toml` matches *Configure → Settings → API → Settings → Socket port* in IB Gateway (or `7497` if using full TWS). |
 | Stock volumes in `check` look 100× too small (TWS only) | Untick *Send market data in lots for US stocks for dual-mode API clients* in TWS *API → Settings*. |
-| `0DTE BWB` shows `disconnected` while `Gap Short` is connected | Verify no other process is using `clientId = 18` (`client_id + client_id_offset`). |
-| `0DTE BWB` cannot qualify `SPX` / `VIX1D` / `SPXW` | Verify Cboe Global Indices and OPRA US Options subscriptions are active and shared with your paper account in IBKR Client Portal. |
 | Paper orders pause in IB Gateway waiting for confirmation | Enable all 4 bypass checkboxes under *Configure → Settings → API → Precautions* in IB Gateway. |
 | View service logs / errors | Run `journalctl --user -u gapshort -n 100 --no-pager` on the PC. |
+| The IB Gateway desktop icon does nothing, or IB Gateway is missing from Activities | IBC renamed IB's start script, which kills IB's stock icon. Install the `IB Gateway` launcher from Step 9b. |
+| The PC shows an IBKR web login page (window `Login Messages`) instead of the Gateway | The Gateway is logged in behind it. Double-click the `IB Gateway` desktop icon, or close that window with its X. Do not close the Gateway's main window: that shuts the Gateway down. |

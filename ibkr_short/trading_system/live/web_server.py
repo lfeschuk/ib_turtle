@@ -4,23 +4,20 @@ It listens on localhost only. `tailscale serve` publishes it with HTTPS to devic
 """
 from __future__ import annotations
 
+import asyncio
 import logging
 import re
+import time
 from pathlib import Path
 
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse, PlainTextResponse, Response
 from pydantic import BaseModel, Field
-
-from typing import TYPE_CHECKING
 
 from .auth import (CSRF_COOKIE, CSRF_HEADER, SESSION_COOKIE, SESSION_LIFETIME_S, AuthStore, LoginLimiter, TokenBucket,
                    csrf_ok, new_csrf_token)
 from .config import LiveConfig
 from .service import BotService
-
-if TYPE_CHECKING:
-    from .bwb_service import BwbBotService
 
 log = logging.getLogger(__name__)
 
@@ -49,7 +46,8 @@ _SECURITY_HEADERS = {
     "Strict-Transport-Security": "max-age=31536000",
 }
 _MAX_BODY = 4096
-_SYMBOL = re.compile(r"^([A-Z][A-Z0-9.]{0,9}|(SPXW|XSP)( \d+/\d+/\d+P)?)$")
+_SYMBOL = re.compile(r"^[A-Z][A-Z0-9.]{0,9}$")
+_DAY = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
 
 class PasswordBody(BaseModel):
@@ -61,26 +59,30 @@ class CloseBody(BaseModel):
     password: str = Field(min_length=1, max_length=256)
 
 
+class PushKeysBody(BaseModel):
+    p256dh: str = Field(min_length=40, max_length=200)
+    auth: str = Field(min_length=16, max_length=64)
+
+
+class PushSubscribeBody(BaseModel):
+    endpoint: str = Field(min_length=10, max_length=2048)
+    keys: PushKeysBody
+
+
+class PushUnsubscribeBody(BaseModel):
+    endpoint: str = Field(min_length=10, max_length=2048)
+
+
 def _set_cookie(resp: Response, key: str, value: str, httponly: bool, max_age: int | None = None) -> None:
     resp.set_cookie(key, value, max_age=max_age, path="/", secure=True, httponly=httponly, samesite="strict")
 
 
 def create_app(service: BotService, cfg: LiveConfig, auth: AuthStore, web_dir: Path = WEB_DIR,
-               bwb_service: BwbBotService | None = None) -> FastAPI:
+               dux_service=None, combo_service=None, zab_service=None, put_service=None) -> FastAPI:
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
     files = {route: ((web_dir / name).read_bytes(), media) for route, (name, media) in _STATIC.items()}
     bucket = TokenBucket()
     login_limiter = LoginLimiter()
-
-    def _svc(request: Request):
-        strat = (request.query_params.get("strategy") or "gapshort").lower()
-        if strat == "gapshort":
-            return service
-        if strat == "bwb":
-            if bwb_service is None:
-                raise HTTPException(status_code=404, detail="0DTE BWB strategy not enabled")
-            return bwb_service
-        raise HTTPException(status_code=422, detail="bad strategy")
 
     @app.middleware("http")
     async def guard(request: Request, call_next):
@@ -135,8 +137,7 @@ def create_app(service: BotService, cfg: LiveConfig, auth: AuthStore, web_dir: P
     @app.get("/api/session")
     async def session(request: Request):
         resp = JSONResponse({"authenticated": auth.valid_session(request.cookies.get(SESSION_COOKIE)),
-                             "mode": cfg.mode,
-                             "bwb_enabled": bwb_service is not None})
+                             "mode": cfg.mode})
         if not request.cookies.get(CSRF_COOKIE):
             _set_cookie(resp, CSRF_COOKIE, new_csrf_token(), httponly=False)
         return resp
@@ -161,102 +162,214 @@ def create_app(service: BotService, cfg: LiveConfig, auth: AuthStore, web_dir: P
         return resp
 
     # ------------------------------------------------------------------ read
-    @app.get("/api/overview")
-    async def overview(request: Request):
-        require_session(request)
-        gs_status = await service.status()
-        gs_eq = service.journal.equity(400)
-        strats: dict = {"gapshort": {"status": gs_status, "equity": gs_eq}}
-        gs_init = float(gs_status.get("initial_capital") or cfg.initial_capital)
-        gs_nlv = float(gs_status.get("net_liquidation") or gs_init)
-        comb_init = gs_init
-        comb_nlv = gs_nlv
-        comb_day = float(gs_status.get("day_pnl") or 0.0)
-        comb_pos = int(gs_status.get("positions") or 0)
-        shared_cap = False
-
-        if bwb_service is not None:
-            bwb_status = await bwb_service.status()
-            bwb_eq = bwb_service.journal.equity(400)
-            strats["bwb"] = {"status": bwb_status, "equity": bwb_eq}
-            b_init = float(bwb_status.get("initial_capital") or cfg.bwb.initial_capital)
-            b_nlv = float(bwb_status.get("net_liquidation") or b_init)
-            shared_cap = (not cfg.isolated_capital) and (not cfg.bwb.isolated_capital)
-            if shared_cap:
-                # Single shared $100k pool: bwb_status.net_liquidation already incorporates shared equity
-                comb_init = gs_init
-                comb_nlv = b_nlv
-            else:
-                comb_init += b_init
-                comb_nlv += b_nlv
-            comb_day += float(bwb_status.get("day_pnl") or 0.0)
-            comb_pos += int(bwb_status.get("positions") or 0)
-
-        return {
-            "combined": {
-                "initial_capital": comb_init,
-                "net_liquidation": comb_nlv,
-                "total_return_pct": (comb_nlv / comb_init - 1.0) * 100.0 if comb_init > 0 else 0.0,
-                "day_pnl": comb_day,
-                "positions": comb_pos,
-                "shared_capital": shared_cap,
-            },
-            "strategies": strats,
-        }
-
     @app.get("/api/status")
     async def status(request: Request):
         require_session(request)
-        return await _svc(request).status()
+        return await service.status()
 
     @app.get("/api/positions")
     async def positions(request: Request):
         require_session(request)
-        return {"positions": await _svc(request).positions_view()}
+        return {"positions": await service.positions_view()}
 
     @app.get("/api/orders")
     async def orders(request: Request):
         require_session(request)
-        return {"orders": await _svc(request).orders_view()}
+        return {"orders": await service.orders_view()}
 
     @app.get("/api/signals")
     async def signals(request: Request):
         require_session(request)
-        return _svc(request).signals_view()
+        return service.signals_view()
 
     @app.get("/api/trades")
     async def trades(request: Request):
         require_session(request)
-        return {"trades": _svc(request).journal.recent_trades(50)}
+        return {"trades": service.journal.recent_trades(50)}
 
     @app.get("/api/equity")
     async def equity(request: Request):
         require_session(request)
-        return {"equity": _svc(request).journal.equity(400)}
+        return {"equity": service.journal.equity(400)}
 
     @app.get("/api/events")
     async def events(request: Request):
         require_session(request)
-        return {"events": _svc(request).journal.events(60)}
+        return {"events": service.journal.events(60)}
 
     @app.get("/api/report")
     async def report(request: Request):
         require_session(request)
-        return _svc(request).report_view()
+        return service.report_view()
+
+    @app.get("/api/tiers")
+    async def tiers(request: Request):
+        """Gap short vs D2: orders, fills, misses and results per tier, plus recent trades with their tier."""
+        require_session(request)
+        return {"tiers": service.journal.tier_summary(), "trades": service.journal.recent_trades(50)}
+
+    @app.get("/api/scoreboard")
+    async def scoreboard_view(request: Request, period: str = "all"):
+        """One row of plain P&L statistics per strategy (read only, from the journals)."""
+        require_session(request)
+        from . import scoreboard
+
+        if period not in scoreboard.PERIODS:
+            raise HTTPException(status_code=400, detail=f"period must be one of {', '.join(scoreboard.PERIODS)}")
+        return scoreboard.build(cfg, service.journal, dux_service.journal if dux_service is not None else None,
+                                combo_service.journal if combo_service is not None else None, period,
+                                model=getattr(service, "edge", None),
+                                services={"gap": service, "dux": dux_service, "combo": combo_service,
+                                          "zab": zab_service, "puts": put_service})
+
+    # ------------------------------------------------------------------ Dux intraday setups
+    @app.get("/api/dux/status")
+    async def dux_status(request: Request):
+        require_session(request)
+        if dux_service is None:
+            return {"enabled": False}
+        return dux_service.status()
+
+    @app.get("/api/dux/day")
+    async def dux_day(request: Request, day: str = ""):
+        """Every Dux decision of one trading day: candidates, rule-by-rule trace, trades and shadow variants."""
+        require_session(request)
+        if dux_service is None:
+            return {"enabled": False}
+        if day and not _DAY.match(day):
+            raise HTTPException(status_code=422, detail="day must look like 2026-11-05")
+        return dux_service.day_view(day or dux_service.broker.today().isoformat())
+
+    @app.get("/api/dux/events")
+    async def dux_events(request: Request):
+        require_session(request)
+        return {"events": dux_service.journal.events(60) if dux_service is not None else []}
+
+    # ------------------------------------------------------------------ ZAB intraday module
+    @app.get("/api/zab/status")
+    async def zab_status(request: Request):
+        require_session(request)
+        if zab_service is None:
+            return {"enabled": False}
+        return zab_service.status()
+
+    @app.get("/api/zab/day")
+    async def zab_day(request: Request, day: str = ""):
+        require_session(request)
+        if zab_service is None:
+            return {"enabled": False}
+        if day and not _DAY.match(day):
+            raise HTTPException(status_code=422, detail="day must look like 2026-11-05")
+        return zab_service.day_view(day or zab_service.broker.today().isoformat())
+
+    @app.get("/api/zab/events")
+    async def zab_events(request: Request):
+        require_session(request)
+        return {"events": zab_service.journal.events(60) if zab_service is not None else []}
+
+    @app.post("/api/zab/pause")
+    async def zab_pause(request: Request):
+        require_session(request)
+        require_csrf(request)
+        if zab_service is None:
+            raise HTTPException(status_code=404, detail="ZAB is off")
+        await zab_service.pause()
+        return {"ok": True}
+
+    @app.post("/api/zab/resume")
+    async def zab_resume(request: Request):
+        require_session(request)
+        require_csrf(request)
+        if zab_service is None:
+            raise HTTPException(status_code=404, detail="ZAB is off")
+        await zab_service.resume()
+        return {"ok": True}
+
+    # ------------------------------------------------------------------ Golden+3P combo bot
+    @app.get("/api/combo/status")
+    async def combo_status(request: Request):
+        require_session(request)
+        if combo_service is None:
+            return {"enabled": False}
+        return combo_service.status()
+
+    @app.get("/api/combo/events")
+    async def combo_events(request: Request):
+        require_session(request)
+        return {"events": combo_service.journal.events(60) if combo_service is not None else []}
+
+    @app.get("/api/combo/equity")
+    async def combo_equity(request: Request):
+        require_session(request)
+        return {"equity": combo_service.equity_rows() if combo_service is not None else []}
+
+    @app.get("/api/compare")
+    async def compare(request: Request):
+        """Shorts ledger vs Golden+3P ledger: normalised curves, monthly / yearly returns, stats, correlation."""
+        require_session(request)
+        if combo_service is None:
+            return {"ok": False, "reason": "Golden+3P combo bot is off", "days": []}
+        return combo_service.compare()
+
+    @app.post("/api/combo/pause")
+    async def combo_pause(request: Request):
+        require_session(request)
+        require_csrf(request)
+        if combo_service is None:
+            raise HTTPException(status_code=404, detail="Golden+3P is off")
+        await combo_service.pause()
+        return {"ok": True}
+
+    @app.post("/api/combo/resume")
+    async def combo_resume(request: Request):
+        require_session(request)
+        require_csrf(request)
+        if combo_service is None:
+            raise HTTPException(status_code=404, detail="Golden+3P is off")
+        await combo_service.resume()
+        return {"ok": True}
+
+    @app.post("/api/combo/flatten")
+    async def combo_flatten(request: Request, body: PasswordBody):
+        require_session(request)
+        require_csrf(request)
+        require_password(body.password)
+        if combo_service is None:
+            raise HTTPException(status_code=404, detail="Golden+3P is off")
+        n = await combo_service.flatten()
+        return {"ok": True, "sold": n}
 
     # ------------------------------------------------------------------ actions
     @app.post("/api/pause")
     async def pause(request: Request):
         require_session(request)
         require_csrf(request)
-        await _svc(request).pause()
+        await service.pause()
         return {"ok": True}
 
     @app.post("/api/resume")
     async def resume(request: Request):
         require_session(request)
         require_csrf(request)
-        await _svc(request).resume()
+        await service.resume()
+        return {"ok": True}
+
+    @app.post("/api/dux/pause")
+    async def dux_pause(request: Request):
+        require_session(request)
+        require_csrf(request)
+        if dux_service is None:
+            raise HTTPException(status_code=404, detail="Dux setups are off")
+        await dux_service.pause()
+        return {"ok": True}
+
+    @app.post("/api/dux/resume")
+    async def dux_resume(request: Request):
+        require_session(request)
+        require_csrf(request)
+        if dux_service is None:
+            raise HTTPException(status_code=404, detail="Dux setups are off")
+        await dux_service.resume()
         return {"ok": True}
 
     @app.post("/api/close")
@@ -268,7 +381,7 @@ def create_app(service: BotService, cfg: LiveConfig, auth: AuthStore, web_dir: P
         if not _SYMBOL.match(symbol):
             raise HTTPException(status_code=422, detail="bad symbol")
         try:
-            how = await _svc(request).close_position(symbol)
+            how = await service.close_position(symbol)
         except LookupError:
             raise HTTPException(status_code=404, detail="no open position in that symbol")
         return {"ok": True, "order_type": how}
@@ -278,7 +391,78 @@ def create_app(service: BotService, cfg: LiveConfig, auth: AuthStore, web_dir: P
         require_session(request)
         require_csrf(request)
         require_password(body.password)
-        n = await _svc(request).flatten()
-        return {"ok": True, "covered": n}
+        n_dux = 0
+        if dux_service is not None:
+            try:
+                n_dux = await dux_service.flatten()
+            except Exception as exc:          # never block the gap-short flatten
+                log.error("dux flatten failed: %s", type(exc).__name__)
+        n = await service.flatten()
+        return {"ok": True, "covered": n + n_dux, "covered_dux": n_dux}
+
+    # ------------------------------------------------------------------ PWA Web Push
+    push_test_last = [0.0]
+
+    def _web_push():
+        return getattr(getattr(service, "notifier", None), "web_push", None)
+
+    @app.get("/api/push/status", dependencies=[Depends(require_session)])
+    async def push_status(request: Request):
+        wp = _web_push()
+        supported = bool(wp is not None and wp.configured)
+        return {
+            "supported": supported,
+            "public_key": wp.public_key if supported else "",
+            "subscriptions": wp.count() if supported else 0,
+        }
+
+    @app.post("/api/push/subscribe", dependencies=[Depends(require_session), Depends(require_csrf)])
+    async def push_subscribe(request: Request, body: PushSubscribeBody):
+        wp = _web_push()
+        if wp is None or not wp.configured:
+            raise HTTPException(status_code=503, detail="web push is unavailable")
+        try:
+            count = wp.subscribe(
+                body.endpoint,
+                body.keys.p256dh,
+                body.keys.auth,
+                user_agent=request.headers.get("user-agent", ""),
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc))
+        service.journal.event("info", "push", "Enabled phone push notifications")
+        return {"ok": True, "subscriptions": count}
+
+    @app.post("/api/push/unsubscribe", dependencies=[Depends(require_session), Depends(require_csrf)])
+    async def push_unsubscribe(request: Request, body: PushUnsubscribeBody):
+        wp = _web_push()
+        if wp is None or not wp.configured:
+            raise HTTPException(status_code=503, detail="web push is unavailable")
+        try:
+            count = wp.unsubscribe(body.endpoint)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc))
+        service.journal.event("info", "push", "Disabled phone push notifications")
+        return {"ok": True, "subscriptions": count}
+
+    @app.post("/api/push/test", dependencies=[Depends(require_session), Depends(require_csrf)])
+    async def push_test(request: Request):
+        wp = _web_push()
+        if wp is None or not wp.configured:
+            raise HTTPException(status_code=503, detail="web push is unavailable")
+        now = time.monotonic()
+        if push_test_last[0] and (now - push_test_last[0]) < 5.0:
+            raise HTTPException(status_code=429, detail="wait a few seconds before sending another test push")
+        push_test_last[0] = now
+        res = await asyncio.get_running_loop().run_in_executor(
+            None,
+            wp.send_all,
+            "Trading Control",
+            "Push notifications are active on this device.",
+            "high",
+            "/",
+            "gapshort-test",
+        )
+        return {"ok": res["delivered"] > 0, **res}
 
     return app

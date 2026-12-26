@@ -1,4 +1,7 @@
-"""Phone notifications (ntfy and/or Telegram) and a healthchecks.io heartbeat. Secrets never reach the logs."""
+"""Phone notifications (ntfy, Telegram, and native PWA Web Push) and a healthchecks.io heartbeat.
+
+Secrets never reach the logs.
+"""
 from __future__ import annotations
 
 import asyncio
@@ -7,6 +10,7 @@ import urllib.parse
 import urllib.request
 
 from .config import LiveConfig
+from .web_push import WebPushService
 
 log = logging.getLogger(__name__)
 
@@ -20,10 +24,11 @@ class Notifier:
         hc = secrets.get("healthchecks_url", "")
         self.healthchecks_url = hc if hc.startswith("https://") else ""
         self.prefix = "" if cfg.mode == "live" else f"[{cfg.mode}] "
+        self.web_push = WebPushService.from_config(cfg, secrets)
 
     @property
     def enabled(self) -> bool:
-        return bool(self.ntfy_url or (self.telegram_token and self.telegram_chat))
+        return bool(self.ntfy_url or (self.telegram_token and self.telegram_chat) or self.web_push.enabled)
 
     def _post_ntfy(self, title: str, text: str, priority: str) -> None:
         headers = {"Title": title, "Priority": priority}
@@ -49,6 +54,11 @@ class Notifier:
                 self._post_telegram(title, text)
             except Exception as exc:
                 log.warning("telegram notification failed: %s", type(exc).__name__)
+        if self.web_push.enabled:
+            try:
+                self.web_push.send_all(title, text, priority=priority)
+            except Exception as exc:
+                log.warning("web push notification failed: %s", type(exc).__name__)
 
     async def send(self, title: str, text: str, priority: str = "default") -> None:
         if self.enabled:
